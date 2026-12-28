@@ -1,0 +1,13 @@
+[package]
+name = "pak"
+version = "0.2.0"
+edition = "2021"
+description = "One CLI over open package sources. No other package manager required."
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["tls", "proxy-from-env", "native-certs"] }
+sha2 = "0.10"
+zip = "2"
