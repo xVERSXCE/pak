@@ -28,10 +28,10 @@ driving twelve other managers.
 ```text
 pak doctor                          sources, installed packages, pins
 pak setup-path                      add the shim folder to PATH (once)
-pak search <pkg>                    search Scoop buckets, npm, PyPI, crates.io
+pak search <pkg>                    search Scoop, Homebrew, npm, PyPI, crates.io
 pak install <pkg> [--dry-run]       native install from a Scoop manifest
 pak uninstall <pkg>
-pak outdated                        what needs updating (pins marked)
+pak outdated                        what needs updating, pak itself first (pins marked)
 pak update [pkg] [--except <pkg>]   update, respecting pins and exclusions
 pak update pak                      self-update from GitHub Releases
 pak pin <pkg>[@version]             exclude a package from updates
@@ -56,7 +56,7 @@ Early prototype (v0.2), private while being tested.
 
 Working today:
 
-- Search across Scoop Main/Extras buckets, npm, PyPI and crates.io
+- Search across Scoop Main/Extras buckets, Homebrew formulae/casks, npm, PyPI and crates.io
 - Native install of portable Scoop-manifest artifacts with hash verification,
   extraction and shims
 - Outdated/update with pins and per-run exclusions

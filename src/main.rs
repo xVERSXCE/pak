@@ -212,6 +212,15 @@ fn cmd_search(pkg: &str) -> i32 {
         println!("[crates] {pkg} {} — {}", v["crate"]["max_version"].as_str().unwrap_or("?"),
                  v["crate"]["description"].as_str().unwrap_or("")); found = true;
     }
+    // Homebrew (macOS): formulae + casks via the public JSON API.
+    if let Ok(v) = get_json(&format!("https://formulae.brew.sh/api/formula/{pkg}.json")) {
+        println!("[brew] {pkg} {} — {}", v["versions"]["stable"].as_str().unwrap_or("?"),
+                 v["desc"].as_str().unwrap_or("")); found = true;
+    }
+    if let Ok(v) = get_json(&format!("https://formulae.brew.sh/api/cask/{pkg}.json")) {
+        println!("[brew-cask] {pkg} {} — {}", v["version"].as_str().unwrap_or("?"),
+                 v["desc"].as_str().unwrap_or("")); found = true;
+    }
     if !found { println!("pak: '{pkg}' not found in any source"); return 1; }
     0
 }
@@ -312,6 +321,19 @@ fn cmd_self_update(repo_arg: Option<&str>, dry: bool) -> i32 {
 }
 fn cmd_outdated() -> i32 {
     let cfg = load();
+    // pak checks itself first.
+    match cfg.self_repo.clone().or_else(|| std::env::var("PAK_REPO").ok()) {
+        Some(repo) => match get_json(&format!("https://api.github.com/repos/{repo}/releases/latest")) {
+            Ok(rel) => {
+                let latest = rel["tag_name"].as_str().unwrap_or("?").trim_start_matches('v');
+                if latest != VERSION {
+                    println!("pak: {VERSION} -> {latest}  (run: pak update pak)");
+                } else { println!("pak: {VERSION} (current)"); }
+            }
+            Err(_) => println!("pak: {VERSION} (self-check unreachable)"),
+        },
+        None => println!("pak: {VERSION} (set repo once: pak self-update --repo owner/repo)"),
+    }
     if cfg.installed.is_empty() { println!("pak: nothing installed yet"); return 0; }
     for (name, inst) in &cfg.installed {
         match scoop_manifest(name) {
