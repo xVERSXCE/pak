@@ -2,7 +2,7 @@
 
 **One CLI over open package sources. No other package manager required.**
 
-Windows software installation is fragmented: winget, Scoop, Chocolatey, npm,
+Windows software installation in the Terminal is fragmented: winget, Scoop, Chocolatey, npm,
 Yarn, Bun, pip, uv, cargo, conda, NuGet, pacman — twelve managers over
 maybe seven actual sources (npm/Yarn/Bun share the npm registry, pip/uv
 share PyPI), each with its own commands and its own opinions about your
