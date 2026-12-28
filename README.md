@@ -3,8 +3,10 @@
 **One CLI over open package sources. No other package manager required.**
 
 Windows software installation is fragmented: winget, Scoop, Chocolatey, npm,
-Yarn, Bun, pip, uv, cargo, conda, NuGet, pacman — each with its own sources,
-its own commands, and its own opinions about your `PATH`. pak is one small
+Yarn, Bun, pip, uv, cargo, conda, NuGet, pacman — twelve managers over
+maybe seven actual sources (npm/Yarn/Bun share the npm registry, pip/uv
+share PyPI), each with its own commands and its own opinions about your
+`PATH`. pak is one small
 Rust binary that talks to the open package sources directly instead of
 driving twelve other managers.
 
