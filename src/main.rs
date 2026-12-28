@@ -1,7 +1,8 @@
 //! pak — native client for open package sources.
 //! Reads Scoop bucket manifests (Unlicense/MIT), winget-pkgs manifests (MIT),
-//! and the npm / PyPI / crates.io registries directly. No winget, Scoop,
-//! Chocolatey, npm, pip or cargo needs to be installed for pak to work.
+//! and the npm / PyPI / crates.io registries directly.
+//! No winget, Scoop, Chocolatey, npm, pip or cargo needs to be
+//! installed for pak to work.
 //! Installs verify SHA-256 when the manifest provides one and drop a shim
 //! into ~/.pak/shims — the single folder that goes on PATH once.
 use serde::{Deserialize, Serialize};
