@@ -21,7 +21,15 @@ struct Config {
     #[serde(default)] self_repo: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Installed { version: String, source: String, dir: String }
+struct Installed {
+    version: String,
+    source: String,
+    dir: String,
+    /// Shim names created for this package (e.g. "rg" for ripgrep), so
+    /// uninstall removes exactly those instead of guessing from the
+    /// package name. Empty for installs recorded before this field.
+    #[serde(default)] bins: Vec<String>,
+}
 
 fn home() -> PathBuf {
     std::env::var_os("PAK_HOME").map(PathBuf::from)
@@ -81,12 +89,22 @@ impl ScoopManifest {
         let hash = pick(&a.get("hash").cloned());
         Some((url, hash))
     }
-    fn bins(&self) -> Vec<String> {
+    /// (exe path in the artifact, shim name). Scoop's bin entries are either
+    /// "app.exe" or ["app.exe", "alias", ...]; the alias is the command name
+    /// users type, so it decides the shim name when present.
+    fn bins(&self) -> Vec<(String, String)> {
+        let stem = |s: &str| Path::new(s).file_stem().unwrap_or_default()
+            .to_string_lossy().to_string();
         match &self.bin {
-            Some(serde_json::Value::String(s)) => vec![s.clone()],
+            Some(serde_json::Value::String(s)) => vec![(s.clone(), stem(s))],
             Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Array(inner) => inner.first()?.as_str().map(|s| s.to_string()),
+                serde_json::Value::String(s) => Some((s.clone(), stem(s))),
+                serde_json::Value::Array(inner) => {
+                    let exe = inner.first()?.as_str()?.to_string();
+                    let alias = inner.get(1).and_then(|x| x.as_str())
+                        .map(|s| s.to_string()).unwrap_or_else(|| stem(&exe));
+                    Some((exe, alias))
+                }
                 _ => None }).collect(),
             _ => vec![],
         }
@@ -194,8 +212,86 @@ fn cmd_setup_path() -> i32 {
     }
     0
 }
+fn url_encode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+            (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+/// winget catalog search via the public winget.run index, so a bare name
+/// finds the full package ID (searching "pawnio" finds "namazso.PawnIO").
+/// Search only for now: installs still come from Scoop manifests.
+fn winget_search(pkg: &str) -> Vec<(String, String, String)> {
+    let url = format!("https://api.winget.run/v2/packages?query={}&take=10",
+                      url_encode(pkg));
+    let Ok(v) = get_json(&url) else { return vec![] };
+    let pkgs = v["Packages"].as_array().or_else(|| v["packages"].as_array());
+    let Some(pkgs) = pkgs else { return vec![] };
+    let needle = pkg.to_lowercase();
+    pkgs.iter().filter_map(|p| {
+        let id = p["Id"].as_str().or_else(|| p["id"].as_str())?.to_string();
+        let latest = if p["Latest"].is_object() { &p["Latest"] } else { &p["latest"] };
+        let name = latest["Name"].as_str().or_else(|| latest["name"].as_str())
+            .unwrap_or("").to_string();
+        // The index does fuzzy text search; keep only hits whose ID or name
+        // actually contains what was typed, so results stay honest.
+        if !id.to_lowercase().contains(&needle)
+            && !name.to_lowercase().contains(&needle) { return None; }
+        let versions = p["Versions"].as_array().or_else(|| p["versions"].as_array());
+        let version = versions.and_then(|vs| vs.iter()
+            .filter_map(|x| x.as_str()).last()).unwrap_or("?").to_string();
+        let desc = latest["Description"].as_str()
+            .or_else(|| latest["description"].as_str()).unwrap_or("").to_string();
+        Some((id, version, desc))
+    }).take(5).collect()
+}
+/// Exact winget ID lookup in the official winget-pkgs repo, so
+/// `pak search namazso.PawnIO` matches the ID even when the fuzzy
+/// index above is stale and does not know the package yet.
+fn winget_id_lookup(id: &str) -> Option<(String, String, String)> {
+    let (publisher, rest) = id.split_once('.')?;
+    if publisher.is_empty() || rest.is_empty() { return None; }
+    let first = publisher.chars().next()?.to_lowercase().to_string();
+    let path = format!("manifests/{first}/{publisher}/{}",
+                       rest.replace('.', "/"));
+    let url = format!(
+        "https://api.github.com/repos/microsoft/winget-pkgs/contents/{path}");
+    let v = get_json(&url).ok()?;
+    let mut versions: Vec<String> = v.as_array()?.iter()
+        .filter(|e| e["type"].as_str() == Some("dir"))
+        .filter_map(|e| e["name"].as_str().map(|s| s.to_string())).collect();
+    // Numeric-segment compare so 1.10 sorts after 1.9.
+    let key = |s: &str| s.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    versions.sort_by(|a, b| key(a).cmp(&key(b)).then(a.cmp(b)));
+    let latest = versions.last()?.clone();
+    // Best-effort description from the en-US locale manifest.
+    let locale = format!("https://raw.githubusercontent.com/microsoft/\
+        winget-pkgs/master/{path}/{latest}/{id}.locale.en-US.yaml");
+    let desc = get(&locale).ok()
+        .and_then(|text| text.lines()
+            .find_map(|l| l.strip_prefix("ShortDescription:"))
+            .map(|s| s.trim().trim_matches('"').to_string()))
+        .unwrap_or_default();
+    Some((id.to_string(), latest, desc))
+}
 fn cmd_search(pkg: &str) -> i32 {
     let mut found = false;
+    let mut seen: Vec<String> = vec![];
+    if pkg.contains('.') {
+        if let Some((id, version, desc)) = winget_id_lookup(pkg) {
+            println!("[winget] {id} {version} — {desc}");
+            seen.push(id.to_lowercase());
+            found = true;
+        }
+    }
+    for (id, version, desc) in winget_search(pkg) {
+        if seen.contains(&id.to_lowercase()) { continue; }
+        println!("[winget] {id} {version} — {desc}");
+        found = true;
+    }
     if let Some((src, m)) = scoop_manifest(pkg) {
         println!("[{src}] {pkg} {} — {}", m.version, m.description.clone().unwrap_or_default());
         found = true;
@@ -229,7 +325,8 @@ fn install_scoop(name: &str, dry: bool) -> Result<Installed, String> {
     let (src, m) = scoop_manifest(name).ok_or_else(|| format!("'{name}' not in scoop buckets"))?;
     let (url, hash) = m.artifact().ok_or("manifest has no artifact for this architecture")?;
     println!("pak: {name} {} from {src}\n  {url}", m.version);
-    if dry { return Ok(Installed { version: m.version, source: src, dir: String::new() }); }
+    if dry { return Ok(Installed { version: m.version, source: src,
+                                   dir: String::new(), bins: vec![] }); }
     let bytes = download(&url)?;
     if let Some(expected) = &hash {
         let expected = expected.trim_start_matches("sha256:").to_lowercase();
@@ -245,20 +342,32 @@ fn install_scoop(name: &str, dry: bool) -> Result<Installed, String> {
         let file = url.rsplit('/').next().unwrap_or(name).split('#').next().unwrap_or(name);
         fs::write(dest.join(file), &bytes).map_err(|e| e.to_string())?;
     }
-    let bins = if m.bins().is_empty() { vec![format!("{name}.exe")] } else { m.bins() };
-    for bin in &bins {
+    let bins = if m.bins().is_empty() {
+        vec![(format!("{name}.exe"), name.to_string())]
+    } else { m.bins() };
+    let mut shim_names = vec![];
+    for (bin, alias) in &bins {
         match find_exe(&dest, bin) {
-            Some(exe) => println!("pak: shim -> {}", make_shim(bin, &exe)?.display()),
+            Some(exe) => {
+                println!("pak: shim -> {}", make_shim(alias, &exe)?.display());
+                shim_names.push(alias.clone());
+            }
             None => println!("pak: warning — bin '{bin}' not found in {}", dest.display()),
         }
     }
-    Ok(Installed { version: m.version, source: src, dir: dest.to_string_lossy().to_string() })
+    Ok(Installed { version: m.version, source: src,
+                   dir: dest.to_string_lossy().to_string(), bins: shim_names })
 }
 fn cmd_install(pkg: &str, dry: bool) -> i32 {
     match install_scoop(pkg, dry) {
         Ok(inst) => {
-            if !dry { let mut cfg = load(); cfg.installed.insert(pkg.to_string(), inst); save(&cfg); }
-            println!("pak: {pkg} installed. New terminal if PATH was just set up.");
+            if dry {
+                println!("pak: dry-run — would install {pkg} {} from {}. Nothing installed.",
+                         inst.version, inst.source);
+            } else {
+                let mut cfg = load(); cfg.installed.insert(pkg.to_string(), inst); save(&cfg);
+                println!("pak: {pkg} installed. New terminal if PATH was just set up.");
+            }
             0
         }
         Err(e) => { eprintln!("pak: {e}"); 1 }
@@ -320,6 +429,18 @@ fn cmd_self_update(repo_arg: Option<&str>, dry: bool) -> i32 {
     println!("pak: updated to {tag}. Old binary kept at {} until next run.", old.display());
     0
 }
+/// What a pin means for a candidate version: no pin -> update freely;
+/// pin without version -> never update; pin at a version -> update only
+/// to exactly that version, never past it.
+fn pin_blocks(cfg: &Config, name: &str, candidate: &str) -> Option<String> {
+    match cfg.pins.get(name) {
+        None => None,
+        Some(None) => Some(format!("{name} pinned — skipping")),
+        Some(Some(v)) if v != candidate =>
+            Some(format!("{name} pinned at {v} — not updating to {candidate}")),
+        Some(Some(_)) => None,
+    }
+}
 fn cmd_outdated() -> i32 {
     let cfg = load();
     // pak checks itself first.
@@ -340,7 +461,11 @@ fn cmd_outdated() -> i32 {
         match scoop_manifest(name) {
             Some((_, m)) if m.version != inst.version =>
                 println!("{name}: {} -> {}{}", inst.version, m.version,
-                         if cfg.pins.contains_key(name) { "  (pinned, excluded)" } else { "" }),
+                         match cfg.pins.get(name) {
+                             Some(Some(v)) => format!("  (pinned at {v}, excluded)"),
+                             Some(None) => "  (pinned, excluded)".to_string(),
+                             None => String::new(),
+                         }),
             Some(_) => println!("{name}: {} (current)", inst.version),
             None => println!("{name}: {} (source unreachable)", inst.version),
         }
@@ -355,14 +480,17 @@ fn cmd_update(only: Option<&str>, except: &[String], dry: bool) -> i32 {
     };
     let mut rc = 0;
     for name in names {
-        if cfg.pins.contains_key(&name) || except.contains(&name) {
-            println!("pak: {name} pinned/excluded — skipping"); continue;
+        if except.contains(&name) {
+            println!("pak: {name} excluded — skipping"); continue;
         }
         let current = cfg.installed.get(&name).map(|i| i.version.clone());
         match scoop_manifest(&name) {
             Some((_, m)) if Some(&m.version) == current.as_ref() =>
                 println!("pak: {name} {} already current", m.version),
-            Some(_) => { rc |= cmd_install(&name, dry); }
+            Some((_, m)) => match pin_blocks(&cfg, &name, &m.version) {
+                Some(why) => println!("pak: {why}"),
+                None => { rc |= cmd_install(&name, dry); }
+            },
             None => { println!("pak: {name} not found in sources"); rc = 1; }
         }
     }
@@ -418,10 +546,27 @@ fn main() -> ExitCode {
             let Some(pkg) = arg else { return ExitCode::from(2) };
             let mut cfg = load();
             if let Some(inst) = cfg.installed.remove(pkg) {
-                let _ = fs::remove_dir_all(&inst.dir);
-                for shim in [shims().join(pkg), shims().join(format!("{pkg}.cmd"))] {
-                    let _ = fs::remove_file(shim);
+                // Remove the shims this package actually created (ripgrep's
+                // is rg.cmd, not ripgrep.cmd), plus any legacy shim whose
+                // contents point into the install dir.
+                let mut names: Vec<String> = inst.bins.clone();
+                names.push(pkg.to_string());
+                for name in &names {
+                    let _ = fs::remove_file(shims().join(name));
+                    let _ = fs::remove_file(shims().join(format!("{name}.cmd")));
                 }
+                if !inst.dir.is_empty() {
+                    if let Ok(rd) = fs::read_dir(shims()) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if fs::read_to_string(&p)
+                                .map(|c| c.contains(&inst.dir)).unwrap_or(false) {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&inst.dir);
                 save(&cfg); println!("pak: {pkg} removed"); 0
             } else { println!("pak: {pkg} is not installed by pak"); 1 }
         }
@@ -448,6 +593,33 @@ mod tests {
             "architecture":{"64bit":{"url":"https://x/app.zip","hash":"abc"}},
             "bin":[["app.exe","app"]]}"#).unwrap();
         assert_eq!(m.artifact().unwrap().0, "https://x/app.zip");
-        assert_eq!(m.bins(), vec!["app.exe".to_string()]);
+        assert_eq!(m.bins(), vec![("app.exe".to_string(), "app".to_string())]);
+    }
+    #[test] fn bin_alias_decides_shim_name() {
+        // ripgrep's Scoop manifest: exe rg.exe, command name rg.
+        let m: ScoopManifest = serde_json::from_str(
+            r#"{"version":"14.0","bin":[["rg.exe","rg"]]}"#).unwrap();
+        assert_eq!(m.bins(), vec![("rg.exe".to_string(), "rg".to_string())]);
+        let m: ScoopManifest = serde_json::from_str(
+            r#"{"version":"1.0","bin":"tool.exe"}"#).unwrap();
+        assert_eq!(m.bins(), vec![("tool.exe".to_string(), "tool".to_string())]);
+    }
+    #[test] fn pin_version_is_evaluated() {
+        let mut cfg = Config::default();
+        assert!(pin_blocks(&cfg, "python", "3.13").is_none());
+        cfg.pins.insert("python".into(), None);
+        assert!(pin_blocks(&cfg, "python", "3.13").is_some());
+        cfg.pins.insert("python".into(), Some("3.11.9".into()));
+        assert!(pin_blocks(&cfg, "python", "3.13").is_some());
+        assert!(pin_blocks(&cfg, "python", "3.11.9").is_none());
+    }
+    #[test] fn url_encoding_keeps_package_ids() {
+        assert_eq!(url_encode("namazso.PawnIO"), "namazso.PawnIO");
+        assert_eq!(url_encode("a b+c"), "a%20b%2Bc");
+    }
+    #[test] fn old_config_without_bins_still_loads() {
+        let inst: Installed = serde_json::from_str(
+            r#"{"version":"1.0","source":"scoop-main","dir":"C:\\x"}"#).unwrap();
+        assert!(inst.bins.is_empty());
     }
 }
