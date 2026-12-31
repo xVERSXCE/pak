@@ -32,9 +32,6 @@ fn shims() -> PathBuf { files::shims(&home()) }
 fn load() -> Config {
     config::load(&home()).unwrap_or_else(|e| { eprintln!("pak: {e}"); std::process::exit(1) })
 }
-fn save(cfg: &Config) {
-    if let Err(e) = config::save(&home(), cfg) { eprintln!("pak: {e}"); std::process::exit(1) }
-}
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
     net::json(&net::http, url).map_err(|e| e.to_string())
 }

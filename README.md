@@ -21,7 +21,8 @@ driving twelve other managers.
   anything changes. Pin a package (for example Python 3.11) and `pak update`
   leaves it alone for as long as you say.
 - **Self-updating.** `pak update pak` pulls the latest GitHub release,
-  verifies its SHA-256 when provided, and swaps the binary in place.
+  and swaps the binary in place only if it matches the release's
+  `<asset>.sha256` (no checksum file, no update).
 - **Verified downloads.** When a manifest provides a SHA-256 hash, pak
   checks the artifact before installing and refuses on mismatch.
 
@@ -60,10 +61,10 @@ Working today:
 
 - Search across Scoop Main/Extras buckets, Homebrew formulae/casks, npm, PyPI and crates.io
 - Native install of portable Scoop-manifest artifacts with hash verification,
-  extraction and shims
+  extraction and shims (.zip and single .exe/.bat/.cmd only; packages that
+  need an installer or another archive format are refused)
 - Outdated/update with pins and per-run exclusions
 - Self-update from GitHub Releases (`pak update pak`)
-- Custom source URL bookkeeping
 
 Not yet:
 
@@ -76,7 +77,7 @@ Not yet:
 
 - Sources are open and forkable (Scoop buckets, winget-pkgs, public
   registries), so no single source shutting down kills pak — it loses that
-  catalog, and custom/mirror source URLs can replace it.
+  catalog. Custom/mirror source URLs are not supported yet.
 - Installed packages and shims keep working even if a source disappears;
   only search, new installs and updates depend on sources being reachable.
 - Hash verification protects integrity; availability is handled by multiple
