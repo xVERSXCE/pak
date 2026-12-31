@@ -39,7 +39,7 @@ pak update pak                      self-update from GitHub Releases
 pak pin <pkg>[@version]             exclude a package from updates
 pak unpin <pkg>
 pak pins
-pak source add|remove|list <url>    manage custom source URLs
+pak source list | remove <url>       custom sources are not supported yet
 ```
 
 ## Build

@@ -16,6 +16,7 @@ mod install;
 mod net;
 mod selfupdate;
 mod sources;
+mod userpath;
 use config::Config;
 
 fn home() -> PathBuf {
@@ -50,19 +51,15 @@ fn cmd_doctor() -> i32 {
     0
 }
 fn cmd_setup_path() -> i32 {
-    let _ = fs::create_dir_all(shims());
-    if cfg!(windows) {
-        let script = format!(
-            "$p=[Environment]::GetEnvironmentVariable('Path','User'); if($p -notlike '*{}*'){{[Environment]::SetEnvironmentVariable('Path',\"$p;{}\",'User'); 'added'}} else {{'already there'}}",
-            shims().display(), shims().display());
-        match std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
-            Ok(o) => println!("pak: shims {} — open a new terminal", String::from_utf8_lossy(&o.stdout).trim()),
-            Err(e) => { eprintln!("pak: {e}"); return 1; }
-        }
-    } else {
+    if let Err(e) = fs::create_dir_all(shims()) { eprintln!("pak: {e}"); return 1; }
+    if !cfg!(windows) {
         println!("pak: add to your shell profile:\n  export PATH=\"{}:$PATH\"", shims().display());
+        return 0;
     }
-    0
+    match userpath::add_to_path(userpath::ENVIRONMENT, &shims().to_string_lossy()) {
+        Ok(said) => { println!("pak: shims {said} - open a new terminal"); 0 }
+        Err(e) => { eprintln!("pak: {e}"); 1 }
+    }
 }
 fn cmd_search(pkg: &str) -> i32 {
     let r = sources::search(&net::http, pkg);
