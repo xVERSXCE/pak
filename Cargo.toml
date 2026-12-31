@@ -1,6 +1,6 @@
 [package]
 name = "pak"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "One CLI over open package sources. No other package manager required."
 license = "MIT"

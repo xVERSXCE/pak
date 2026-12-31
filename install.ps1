@@ -25,7 +25,7 @@ $asset = 'pak-windows-x86_64.exe'   # the name "pak self-update" looks for too
 # The same key is in src/release.rs; "pak-sign keygen" prints it. Empty = no downloads.
 $releaseKey = '4ff43aac9d52f4c3c9e0af57bb248344de2f9835dd2cdb9929ed6569b34bde4b'
 # Releases older than this are refused, also on a machine without pak.
-$minimumVersion = '0.2.1'
+$minimumVersion = '0.2.2'
 
 # Reads PATH unexpanded and writes it back with the same value kind, so
 # %VAR% entries survive (setx and SetEnvironmentVariable would not).

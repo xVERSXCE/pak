@@ -45,7 +45,7 @@ function New-Stub([string]$version) {
     & rustc --crate-name stub -o $out $src
     return $out
 }
-$v021 = New-Stub '0.2.1'; $v100 = New-Stub '1.0.0'; $v200 = New-Stub '2.0.0'
+$v022 = New-Stub '0.2.2'; $v100 = New-Stub '1.0.0'; $v200 = New-Stub '2.0.0'
 
 # The real package, fetched once; the fake below serves it to the installer.
 $ProgressPreference = 'SilentlyContinue'
@@ -122,10 +122,10 @@ try {
     Write-PathValue '%USERPROFILE%\bin;C:\x;' $expand
     [IO.File]::WriteAllText("$root\probe", 'x')
     $public = (Sign 1 "$root\probe")[0]
-    $ps = New-Script $public '0.2.1'
+    $ps = New-Script $public '0.2.2'
 
     Set-Release $v100 '1.0.0'
-    Refused (New-Script '' '0.2.1') 'No release key is pinned' 'while no key is pinned'
+    Refused (New-Script '' '0.2.2') 'No release key is pinned' 'while no key is pinned'
     Check ($global:fetched.Count -eq 0) 'and downloads nothing then'
     Set-Release $v100 '1.0.0' -NoSignature;           Refused $ps 'no .*manifest\.sig' 'an unsigned release'
     Set-Release $v100 '1.0.0' -Sha256Only;            Refused $ps 'has no' 'a release with only .sha256'
@@ -170,7 +170,7 @@ namespace Org.BouncyCastle.Math.EC.Rfc8032 { public static class Ed25519 {
     Check ((Read-Path) -eq "ExpandString|%USERPROFILE%\bin;C:\x;$bin") 'PATH appended, %VAR% and kind kept'
     Check (Run-Install $ps) 'second run succeeds'
     Check ((Read-Path) -eq "ExpandString|%USERPROFILE%\bin;C:\x;$bin") 'PATH entry not duplicated'
-    Set-Release $v021 '0.2.1';                        Refused $ps 'older than the installed' 'a downgrade'
+    Set-Release $v022 '0.2.2';                        Refused $ps 'older than the installed' 'a downgrade'
     Set-Release $v200 '2.0.0'
     Check (Run-Install $ps) "upgrade $why"
     Check ((Hash-File "$bin\pak.exe") -eq (Hash-File $v200)) 'new exe in place'
