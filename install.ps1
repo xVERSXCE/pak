@@ -23,7 +23,7 @@ $asset = 'pak-windows-x86_64.exe'   # the name "pak self-update" looks for too
 
 # Trust anchor. -Repo only says where to look, never whom to trust.
 # The same key is in src/release.rs; "pak-sign keygen" prints it. Empty = no downloads.
-$releaseKey = ''
+$releaseKey = '08cf52af4d953dae2e35505684336fd8f0ccc9926f74d14dca8f5dc0adb0e7d7'
 # Releases older than this are refused, also on a machine without pak.
 $minimumVersion = '0.2.1'
 

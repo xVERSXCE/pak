@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 /// The only key releases are accepted from (64 hex digits). Empty means no
 /// key is pinned yet and every update is refused. `pak-sign keygen` prints the
 /// value; install.ps1 holds the same one.
-pub const RELEASE_KEY: &str = "";
+pub const RELEASE_KEY: &str = "08cf52af4d953dae2e35505684336fd8f0ccc9926f74d14dca8f5dc0adb0e7d7";
 pub const NOT_PINNED: &str = "no release key is pinned in this build yet, so no release \
                               can be verified. Nothing installed.";
 /// Releases older than this are refused whatever is installed. Raise it, and
