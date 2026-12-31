@@ -134,6 +134,7 @@ try {
     Set-Release $v100 '1.0.0' -HugeSignature;         Refused $ps 'sig is larger than' 'an oversized signature'
     Set-Release $v100 '1.0.0' -Tamper;                Refused $ps 'Bad release signature' 'a changed manifest'
     Set-Release $v100 '1.0.0' -Product 'other';       Refused $ps 'another product' 'a wrong product'
+    Set-Release $v100 '1.0.0' -Product "pak`0";       Refused $ps 'another product' 'a product name with a NUL'
     Set-Release $v100 '1.0.0' -Named 'pak-linux';     Refused $ps 'not for' 'a wrong asset'
     Set-Release $v100 '1.0';                          Refused $ps 'Malformed' 'a non-semver version'
     Set-Release $v100 '1.0.0' -Hash ('0' * 64);       Refused $ps 'SHA-256 mismatch' 'a hash mismatch'
@@ -193,6 +194,13 @@ namespace Org.BouncyCastle.Math.EC.Rfc8032 { public static class Ed25519 {
     try { Refused $ps '.' 'to go on when the old exe cannot be moved aside' } finally { $lock.Dispose() }
     Check (-not (Test-Path "$bin\pak.new")) 'no pak.new after a locked exe'
 
+    # Killed between the two moves: only pak.old is left. It still counts as installed.
+    Move-Item -LiteralPath "$bin\pak.exe" -Destination "$bin\pak.old" -Force
+    Set-Release $v100 '1.0.0'
+    $ran = Run-Install $ps
+    Check (-not $ran -and $why -match 'older than the installed') 'refuses a downgrade after an interrupted swap'
+    Check ((Hash-File "$bin\pak.exe") -eq (Hash-File $v200)) 'and puts pak.exe back'
+
     [IO.File]::WriteAllText("$bin\pak.exe", 'broken')
     Refused $ps 'Cannot tell which version' 'when the installed version is unknown'
 
@@ -210,6 +218,12 @@ namespace Org.BouncyCastle.Math.EC.Rfc8032 { public static class Ed25519 {
     Check (-not (Test-Path $bin)) 'folder removed'
     Check ((Read-Path) -eq 'ExpandString|%USERPROFILE%\bin;C:\x') 'bin and empty shims entries removed, others kept'
     Check (Run-Install $ps @{ Uninstall = $true }) 'uninstall twice is fine'
+
+    Set-Release $v200 '2.0.0'
+    Write-PathValue 'C:\x' $expand
+    Push-Location $root
+    try { & $ps -InstallDir 'relative' *> $null } finally { Pop-Location }
+    Check ((Read-Path) -eq "ExpandString|C:\x;$(Join-Path $root 'relative')") 'a relative -InstallDir goes on PATH as a full path'
 
     Write-PathValue 'C:\x' ([Microsoft.Win32.RegistryValueKind]::String)
     Check (Run-Install $ps) 'install with a REG_SZ PATH'

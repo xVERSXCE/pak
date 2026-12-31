@@ -15,6 +15,8 @@ param(
 )
 # HKCU key holding the user PATH. Not a parameter: only the tests change this line.
 $RegKey = 'Environment'
+# A relative folder would put a relative entry on PATH.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $asset = 'pak-windows-x86_64.exe'   # the name "pak self-update" looks for too
@@ -179,7 +181,8 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
     $manifest = Read-Asset "$asset.manifest" 1024
     $sigText = [Text.Encoding]::ASCII.GetString((Read-Asset "$asset.manifest.sig" 1024)).Trim()
     $signature = ConvertFrom-Hex $sigText
-    if (-not (Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature)) {
+    $valid = Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature
+    if ($valid -isnot [bool] -or -not $valid) {
         throw 'Bad release signature - refusing to install.'
     }
     $text = [Text.Encoding]::ASCII.GetString($manifest)
@@ -187,8 +190,8 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
         throw 'Malformed release manifest - refusing to install.'
     }
     $product = $Matches[1]; $version = $Matches[2]; $named = $Matches[3]; $hash = $Matches[4]
-    if ($product -cne 'pak') { throw 'The manifest is for another product - refusing to install.' }
-    if ($named -cne $asset) { throw "The manifest is not for $asset - refusing to install." }
+    if (-not [string]::Equals($product, 'pak', [StringComparison]::Ordinal)) { throw 'The manifest is for another product - refusing to install.' }
+    if (-not [string]::Equals($named, $asset, [StringComparison]::Ordinal)) { throw "The manifest is not for $asset - refusing to install." }
     if ((Compare-Version $version $minimumVersion) -lt 0) {
         throw "Release v$version is older than the minimum v$minimumVersion - refusing to install."
     }
@@ -247,6 +250,10 @@ if ($Uninstall) {
 $work = Join-Path ([IO.Path]::GetTempPath()) ('pak-install-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
+    # A run that was stopped between the two moves left only pak.old.
+    if (-not (Test-Path -LiteralPath $installed) -and (Test-Path -LiteralPath $aside)) {
+        Move-Item -LiteralPath $aside -Destination $installed
+    }
     $source = if ($Local) { Get-LocalExe } else {
         $current = if ($releaseKey -and (Test-Path -LiteralPath $installed)) { Get-InstalledVersion $installed } else { '' }
         Save-ReleaseExe $work $current

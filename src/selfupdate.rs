@@ -24,7 +24,7 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
                    current: &str, exe: &Path, key: &str) -> Result<(), String>
 {
     if key.is_empty() { return Err(release::NOT_PINNED.into()); }
-    let mut cfg = config::load(home)?;
+    let cfg = config::load(home)?;
     let repo = repo_arg.map(str::to_string).or_else(|| cfg.self_repo.clone())
         .or_else(|| std::env::var("PAK_REPO").ok())
         .ok_or("set your GitHub repo once:  pak self-update --repo <owner>/<repo>")?;
@@ -46,16 +46,13 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
         return Err(format!("the release is v{}, older than the minimum v{} - refusing to install",
                            manifest.version_text, release::MINIMUM_VERSION));
     }
-    // Only a repository that served a release signed with the pinned key is remembered.
-    if repo_arg.is_some() && !dry {
-        cfg.self_repo = Some(repo.clone());
-        config::save(home, &cfg)?;
-    }
+
     let installed = parse_version(current)
         .ok_or_else(|| format!("cannot compare with version '{current}'"))?;
     let new = &manifest.version_text;
     if manifest.version == installed {
         println!("pak: already current (v{current})");
+        if !dry { remember(home, cfg, repo_arg); }
         return Ok(());
     }
     if manifest.version < installed {
@@ -78,7 +75,16 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
     }
     println!("pak: updated to v{new}. The old binary is kept at {} until the next update.",
              old.display());
+    remember(home, cfg, repo_arg);
     Ok(())
+}
+
+/// Saves --repo, only once its release was current or has been installed: a mirror
+/// replaying an older signed release or serving a wrong file is not kept.
+fn remember(home: &Path, mut cfg: config::Config, repo_arg: Option<&str>) {
+    let Some(repo) = repo_arg else { return };
+    cfg.self_repo = Some(repo.to_string());
+    if let Err(e) = config::save(home, &cfg) { println!("pak: warning - repo not saved: {e}"); }
 }
 
 /// Windows cannot overwrite a running exe: move the old one aside, move the new one in.
@@ -176,6 +182,22 @@ mod tests {
         // A correctly signed release under somebody else's key, via --repo.
         let (res, exe) = run(pages(&good("2.0.0"), ""), "1.0.0", &public(2), false);
         assert!(res.unwrap_err().contains("signature") && exe == "old");
+    }
+    #[test] fn a_repo_that_replays_or_corrupts_is_not_remembered() {
+        let mut bad = good("2.0.0"); bad.exe = b"evil";
+        for (release, dry) in [(good("0.9.0"), false), (bad, false), (good("2.0.0"), true)] {
+            let h = TempHome::new();
+            let exe = h.0.join("pak.exe");
+            fs::write(&exe, "old").unwrap();
+            let _ = self_update(&h.0, &fake(pages(&release, "")), Some("o/r"), dry,
+                                "1.0.0", &exe, &public(1));
+            assert!(config::load(&h.0).unwrap().self_repo.is_none());
+        }
+        // Being current is a success, so that one is remembered.
+        let h = TempHome::new();
+        self_update(&h.0, &fake(pages(&good("1.0.0"), "")), Some("o/r"), false,
+                    "1.0.0", &h.0.join("pak.exe"), &public(1)).unwrap();
+        assert!(config::load(&h.0).unwrap().self_repo.is_some());
     }
     #[test] fn hash_mismatch_is_refused() {
         let mut r = good("2.0.0"); r.exe = b"evil";
