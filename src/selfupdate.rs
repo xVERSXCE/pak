@@ -1,35 +1,29 @@
-//! Self-update from GitHub Releases. A binary is only installed if the
-//! release ships `<asset>.sha256` and the download matches it.
+//! Self-update from GitHub Releases. A binary is installed only if a manifest
+//! signed with the pinned key names it, its hash matches and it is newer.
 use crate::config;
 use crate::files::valid_name;
 use crate::install::sha256_hex;
 use crate::net::{self, Fetch};
+use crate::release::{self, parse_version};
 use std::fs;
 use std::path::Path;
 
-pub fn asset_matches(name: &str) -> bool {
-    let n = name.to_lowercase();
-    // On Windows the download replaces pak.exe, so only the exact name counts.
-    if cfg!(windows) {
-        let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
-        return n == format!("pak-windows-{arch}.exe");
-    }
-    let os_ok = if cfg!(target_os = "macos") { n.contains("macos") || n.contains("darwin") }
-        else { n.contains("linux") };
-    let arch_ok = if cfg!(target_arch = "x86_64") { n.contains("x86_64") || n.contains("x64") || n.contains("amd64") }
-        else { n.contains("arm64") || n.contains("aarch64") };
-    let packed = [".sha256", ".txt", ".zip", ".gz", ".xz", ".tar", ".deb", ".rpm", ".dmg", ".pkg"];
-    os_ok && arch_ok && !packed.iter().any(|e| n.ends_with(e))
+/// The one release file this build accepts, e.g. pak-windows-x86_64.exe.
+pub fn asset_name() -> String {
+    use std::env::consts::{ARCH, EXE_SUFFIX, OS};
+    format!("pak-{OS}-{ARCH}{EXE_SUFFIX}")
 }
 
 pub fn release_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
 }
 
-/// Ok(()) means: nothing to report as an error.
+/// `key` is release::RELEASE_KEY in real use; tests pass a throwaway key.
+/// `--repo` only says where to look, never whom to trust.
 pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
-                   current: &str, exe: &Path) -> Result<(), String>
+                   current: &str, exe: &Path, key: &str) -> Result<(), String>
 {
+    if key.is_empty() { return Err(release::NOT_PINNED.into()); }
     let mut cfg = config::load(home)?;
     let repo = repo_arg.map(str::to_string).or_else(|| cfg.self_repo.clone())
         .or_else(|| std::env::var("PAK_REPO").ok())
@@ -43,37 +37,34 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
     }
     println!("pak: checking {repo} (current v{current})");
     let rel = net::json(fetch, &release_url(&repo)).map_err(|e| format!("{repo}: {e}"))?;
-    let tag = rel["tag_name"].as_str().ok_or("release has no tag")?;
-    if tag.trim_start_matches('v') == current {
+    let assets = rel["assets"].as_array().cloned().unwrap_or_default();
+    let url = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or_else(|| format!("the release has no {name} - refusing to install"));
+    let asset = asset_name();
+    let (download, manifest_url, sig_url) = (url(&asset)?, url(&format!("{asset}.manifest"))?,
+                                             url(&format!("{asset}.manifest.sig"))?);
+    let load = |u: &str| fetch(u).map_err(|e| format!("download failed: {e}"));
+    let manifest = release::verify(key, &load(manifest_url)?, &load(sig_url)?, &asset)?;
+    let installed = parse_version(current)
+        .ok_or_else(|| format!("cannot compare with version '{current}'"))?;
+    let new = &manifest.version_text;
+    if manifest.version == installed {
         println!("pak: already current (v{current})");
         return Ok(());
     }
-    let assets = rel["assets"].as_array().cloned().unwrap_or_default();
-    let asset = assets.iter().find(|a| asset_matches(a["name"].as_str().unwrap_or("")))
-        .ok_or_else(|| format!("release {tag} has no asset for this OS/arch"))?;
-    let name = asset["name"].as_str().unwrap_or("");
-    let dl = asset["browser_download_url"].as_str().unwrap_or("");
-    println!("pak: v{current} -> {tag}  ({name})");
-    let sum_url = assets.iter()
-        .find(|a| a["name"].as_str() == Some(&format!("{name}.sha256")))
-        .and_then(|a| a["browser_download_url"].as_str())
-        .ok_or_else(|| format!("release {tag} has no {name}.sha256 - refusing to install"))?;
+    if manifest.version < installed {
+        return Err(format!("the release is v{new}, older than v{current} - refusing to install"));
+    }
+    println!("pak: v{current} -> v{new}  ({asset}, signature verified)");
     if dry {
-        println!("pak: dry-run - would download {dl}. Nothing installed.");
+        println!("pak: dry-run - would download {download}. Nothing installed.");
         return Ok(());
     }
-    let sum = net::text(fetch, sum_url)
-        .map_err(|e| format!("cannot load {name}.sha256 ({e}) - refusing to install"))?;
-    let expected = sum.trim_start_matches('\u{feff}').split_whitespace().next()
-        .unwrap_or("").to_lowercase();
-    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("{name}.sha256 holds no SHA-256 - refusing to install"));
-    }
-    let bytes = fetch(dl).map_err(|e| format!("download failed: {e}"))?;
-    if sha256_hex(&bytes) != expected {
+    let bytes = load(download)?;
+    if sha256_hex(&bytes) != manifest.sha256 {
         return Err("SHA-256 mismatch - refusing to install".into());
     }
-    println!("pak: SHA-256 verified");
     let staging = exe.with_extension("new");
     fs::write(&staging, &bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
@@ -89,7 +80,7 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
         }
         return Err(format!("could not replace binary: {e}"));
     }
-    println!("pak: updated to {tag}. Old binary kept at {} until next run.", old.display());
+    println!("pak: updated to v{new}. Old binary kept at {} until next run.", old.display());
     Ok(())
 }
 
@@ -98,56 +89,133 @@ mod tests {
     use super::*;
     use crate::config::tests::TempHome;
     use crate::net::tests::fake;
+    use ed25519_dalek::{Signer, SigningKey};
 
-    const ASSET: &str = if cfg!(windows) { "pak-windows-x86_64.exe" } else { "pak-linux-x86_64" };
+    fn hex(b: &[u8]) -> String { b.iter().map(|b| format!("{b:02x}")).collect() }
+    /// Throwaway keys, derived from a fixed byte.
+    fn signer(n: u8) -> SigningKey { SigningKey::from_bytes(&[n; 32]) }
+    fn public(n: u8) -> String { hex(signer(n).verifying_key().as_bytes()) }
 
-    fn release(sum: Option<Option<&str>>) -> Vec<(String, Vec<u8>)> {
-        let mut assets = format!(r#"{{"name":"{ASSET}","browser_download_url":"https://x/bin"}}"#);
-        if sum.is_some() {
-            assets += &format!(r#",{{"name":"{ASSET}.sha256","browser_download_url":"https://x/sum"}}"#);
-        }
-        let mut pages = vec![
-            (release_url("o/r"), format!(r#"{{"tag_name":"v9","assets":[{assets}]}}"#).into_bytes()),
-            ("https://x/bin".to_string(), b"new".to_vec())];
-        if let Some(Some(s)) = sum { pages.push(("https://x/sum".into(), s.as_bytes().to_vec())); }
+    struct Rel { manifest: String, sig: Option<String>, exe: &'static [u8] }
+    fn signed(manifest: String) -> Rel {
+        let sig = hex(&signer(1).sign(manifest.as_bytes()).to_bytes());
+        Rel { manifest, sig: Some(sig), exe: b"new" }
+    }
+    fn good(version: &str) -> Rel {
+        signed(release::render(version, &asset_name(), &sha256_hex(b"new")))
+    }
+    fn pages(r: &Rel, extra_asset: &str) -> Vec<(String, Vec<u8>)> {
+        let a = asset_name();
+        let mut files = vec![(a.clone(), r.exe.to_vec()),
+                             (format!("{a}.manifest"), r.manifest.clone().into_bytes())];
+        if let Some(s) = &r.sig { files.push((format!("{a}.manifest.sig"), s.clone().into_bytes())); }
+        if !extra_asset.is_empty() { files.push((extra_asset.into(), sha256_hex(r.exe).into_bytes())); }
+        let list: Vec<String> = files.iter().map(|(n, _)|
+            format!(r#"{{"name":"{n}","browser_download_url":"https://x/{n}"}}"#)).collect();
+        let mut pages = vec![(release_url("o/r"),
+            format!(r#"{{"tag_name":"v99","assets":[{}]}}"#, list.join(",")).into_bytes())];
+        pages.extend(files.into_iter().map(|(n, b)| (format!("https://x/{n}"), b)));
         pages
     }
     /// Runs against a stand-in "pak.exe"; returns (result, its content).
-    fn run(sum: Option<Option<&str>>, dry: bool) -> (Result<(), String>, String) {
+    fn run(pages: Vec<(String, Vec<u8>)>, current: &str, key: &str, dry: bool)
+        -> (Result<(), String>, String)
+    {
         let h = TempHome::new();
         let exe = h.0.join("pak.exe");
         fs::write(&exe, "old").unwrap();
-        let r = self_update(&h.0, &fake(release(sum)), Some("o/r"), dry, "1", &exe);
+        let r = self_update(&h.0, &fake(pages), Some("o/r"), dry, current, &exe, key);
+        assert!(!exe.with_extension("new").exists());
+        if dry { assert!(!h.0.join("config.json").exists()); }
         (r, fs::read_to_string(&exe).unwrap())
     }
-
-    #[test] fn unverified_binary_is_never_installed() {
-        let wrong = "0".repeat(64);
-        // no .sha256 asset, unloadable asset, junk content, wrong hash
-        for sum in [None, Some(None), Some(Some("junk")), Some(Some(wrong.as_str()))] {
-            let (r, exe) = run(sum, false);
-            assert!(r.is_err(), "{sum:?}");
-            assert_eq!(exe, "old", "{sum:?}");
-        }
+    fn refused(r: Rel, current: &str, why: &str) {
+        let (res, exe) = run(pages(&r, ""), current, &public(1), false);
+        let err = res.expect_err(why);
+        assert!(err.contains(why), "expected '{why}', got '{err}'");
+        assert_eq!(exe, "old", "{why}");
     }
-    #[test] fn verified_binary_is_installed() {
-        let good = format!("{}  {ASSET}", sha256_hex(b"new"));
-        let (r, exe) = run(Some(Some(&good)), false);
+
+    #[test] fn signed_newer_release_is_installed() {
+        let (r, exe) = run(pages(&good("0.10.0"), ""), "0.9.0", &public(1), false); // numeric
         r.unwrap();
         assert_eq!(exe, "new");
     }
-    #[test] fn bug13_dry_run_saves_nothing() {
-        let h = TempHome::new();
-        let exe = h.0.join("pak.exe");
-        fs::write(&exe, "old").unwrap();
-        self_update(&h.0, &fake(release(Some(None))), Some("o/r"), true, "1", &exe).unwrap();
-        assert!(!h.0.join("config.json").exists());
-        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+    #[test] fn unsigned_releases_are_refused() {
+        let mut r = good("2.0.0"); r.sig = None;
+        refused(r, "1.0.0", ".manifest.sig");
+        // Only a plain checksum file, as older releases had: no fallback.
+        let a = asset_name();
+        let p = pages(&good("2.0.0"), &format!("{a}.sha256")).into_iter()
+            .map(|(u, b)| if u == release_url("o/r") {
+                (u, String::from_utf8(b).unwrap().replace(".manifest", ".other").into_bytes())
+            } else { (u, b) }).collect();
+        let (res, exe) = run(p, "1.0.0", &public(1), false);
+        assert!(res.is_err() && exe == "old");
     }
-    #[test] fn asset_selection() {
-        assert!(asset_matches(ASSET));
-        assert!(!asset_matches("pak-linux-x86_64.sha256"));
-        assert!(!asset_matches("pak-windows-x86_64.zip"));
-        assert!(!asset_matches("pak-linux-x86_64.tar.gz"));
+    #[test] fn bad_signatures_are_refused() {
+        let mut r = good("2.0.0"); r.manifest = r.manifest.replace("2.0.0", "3.0.0");
+        refused(r, "1.0.0", "signature");
+        for sig in ["", "junk", &"0".repeat(128)] {
+            let mut r = good("2.0.0"); r.sig = Some(sig.into());
+            refused(r, "1.0.0", "signature");
+        }
+        // A correctly signed release under somebody else's key, via --repo.
+        let (res, exe) = run(pages(&good("2.0.0"), ""), "1.0.0", &public(2), false);
+        assert!(res.unwrap_err().contains("signature") && exe == "old");
+    }
+    #[test] fn hash_mismatch_is_refused() {
+        let mut r = good("2.0.0"); r.exe = b"evil";
+        refused(r, "1.0.0", "SHA-256 mismatch");
+    }
+    #[test] fn wrong_product_asset_or_form_is_refused() {
+        let (a, h) = (asset_name(), sha256_hex(b"new"));
+        let m = release::render("2.0.0", &a, &h);
+        refused(signed(m.replace("product=pak", "product=other")), "1.0.0", "another product");
+        refused(signed(release::render("2.0.0", "pak-other", &h)), "1.0.0", "manifest is not for");
+        refused(signed(m.replace('\n', "\r\n")), "1.0.0", "another product");
+        for broken in [m.clone() + "extra=1\n", m.trim_end().to_string(),
+                       release::render("2.0", &a, &h), release::render("2.0.0-rc1", &a, &h),
+                       release::render("02.0.0", &a, &h), release::render("2.0.0", &a, "abc")] {
+            refused(signed(broken), "1.0.0", "malformed");
+        }
+    }
+    #[test] fn older_releases_are_refused_and_equal_ones_ignored() {
+        refused(good("0.9.0"), "0.10.0", "older than");
+        let (r, exe) = run(pages(&good("1.0.0"), ""), "1.0.0", &public(1), false);
+        assert!(r.is_ok() && exe == "old");
+    }
+    #[test] fn unpinned_key_fails_closed() {
+        let (r, exe) = run(pages(&good("2.0.0"), ""), "1.0.0", "", false);
+        assert!(r.unwrap_err().contains("no release key is pinned") && exe == "old");
+    }
+    #[test] fn bug13_dry_run_saves_and_installs_nothing() {
+        let (r, exe) = run(pages(&good("2.0.0"), ""), "1.0.0", &public(1), true);
+        assert!(r.is_ok() && exe == "old");
+    }
+    #[test] fn installer_pins_the_same_key_and_no_newer_minimum() {
+        let script = include_str!("../install.ps1");
+        assert!(script.contains(&format!("\n$releaseKey = '{}'", release::RELEASE_KEY)));
+        let min = script.split("\n$minimumVersion = '").nth(1).unwrap().split('\'').next().unwrap();
+        assert!(parse_version(min).unwrap() <= parse_version(env!("CARGO_PKG_VERSION")).unwrap());
+    }
+    /// The same file is run against the PowerShell verifier.
+    #[test] fn ed25519_vectors() {
+        let mut n = 0;
+        for line in include_str!("../tests/ed25519-vectors.txt").lines() {
+            let [label, key, msg, sig, expect] = line.split(' ').collect::<Vec<_>>()[..]
+                else { panic!("{line}") };
+            let bytes = |s: &str| -> Vec<u8> {
+                if s == "-" { return vec![]; }
+                (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+            };
+            let got = match (<[u8; 32]>::try_from(bytes(key)), <[u8; 64]>::try_from(bytes(sig))) {
+                (Ok(k), Ok(s)) => release::verify_signature(&k, &bytes(msg), &s),
+                _ => false,
+            };
+            assert_eq!(got, expect == "ok", "{label}");
+            n += 1;
+        }
+        assert!(n >= 40, "{n}");
     }
 }

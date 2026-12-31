@@ -14,6 +14,7 @@ mod config;
 mod files;
 mod install;
 mod net;
+mod release;
 mod selfupdate;
 mod sources;
 mod userpath;
@@ -76,7 +77,7 @@ fn cmd_search(pkg: &str) -> i32 {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn cmd_self_update(repo: Option<&str>, dry: bool) -> i32 {
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => { eprintln!("pak: {e}"); return 1; } };
-    match selfupdate::self_update(&home(), &net::http, repo, dry, VERSION, &exe) {
+    match selfupdate::self_update(&home(), &net::http, repo, dry, VERSION, &exe, release::RELEASE_KEY) {
         Ok(()) => 0,
         Err(e) => { eprintln!("pak: {e}"); 1 }
     }
@@ -88,7 +89,7 @@ fn cmd_outdated() -> i32 {
         Some(repo) => match get_json(&selfupdate::release_url(&repo)) {
             Ok(rel) => {
                 let latest = rel["tag_name"].as_str().unwrap_or("?").trim_start_matches('v');
-                if latest != VERSION {
+                if release::parse_version(latest) > release::parse_version(VERSION) {
                     println!("pak: {VERSION} -> {latest}  (run: pak update pak)");
                 } else { println!("pak: {VERSION} (current)"); }
             }

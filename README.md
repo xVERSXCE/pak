@@ -21,10 +21,51 @@ driving twelve other managers.
   anything changes. Pin a package (for example Python 3.11) and `pak update`
   leaves it alone for as long as you say.
 - **Self-updating.** `pak update pak` pulls the latest GitHub release,
-  and swaps the binary in place only if it matches the release's
-  `<asset>.sha256` (no checksum file, no update).
+  and swaps the binary in place only if the release is newer and signed with
+  the pinned key (see Releasing).
 - **Verified downloads.** When a manifest provides a SHA-256 hash, pak
   checks the artifact before installing and refuses on mismatch.
+
+## Install (Windows, no admin)
+
+With Windows PowerShell 5.1 or PowerShell 7, from a clone or download of this repo:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1          # latest GitHub release
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local   # pak.exe next to the script, or cargo build
+```
+
+The script puts `pak.exe` into `%USERPROFILE%\.pak\bin` and adds that folder to
+your user PATH. It leaves other entries as they are (including `%VAR%`) and is
+safe to run again. Then open a new terminal and run `pak setup-path` once.
+
+A release is installed only if its manifest carries a valid Ed25519 signature
+from the key pinned in the script, the hash matches, and it is not older than the
+installed pak or the script's minimum version. **Until a release key is pinned,
+downloading is disabled**; use `-Local`. `-Local` installs your own build and
+checks no signature. Downloading also needs a public repository with a release.
+
+**Uninstall:** `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall`
+removes pak and its PATH entry. Installed packages stay; to remove those too,
+`pak uninstall` them first, then delete `%USERPROFILE%\.pak` and the
+`.pak\shims` PATH entry.
+
+## Releasing
+
+Once, create your signing key (you choose a passphrase; the encrypted key goes to
+`%USERPROFILE%\.pak-signing\release.key` - back it up, never commit it):
+
+```powershell
+cargo run --release --manifest-path tools\pak-sign\Cargo.toml -- keygen
+```
+
+Put the printed public key into `RELEASE_KEY` in `src/release.rs` and
+`$releaseKey` in `install.ps1`, and commit. For each release:
+
+1. Raise `version` in `Cargo.toml` (`X.Y.Z`); optionally raise `$minimumVersion`.
+2. Run `cargo test`, then `scripts\make-release.ps1` (asks for the passphrase).
+3. Tag `v<version>` and attach the three files from `dist\`: the `.exe`, its
+   `.manifest` and its `.manifest.sig`.
 
 ## Commands
 
