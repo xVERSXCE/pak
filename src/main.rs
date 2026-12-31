@@ -13,6 +13,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod cli;
+
 #[derive(Serialize, Deserialize, Default)]
 struct Config {
     #[serde(default)] pins: BTreeMap<String, Option<String>>,
@@ -496,86 +498,88 @@ fn cmd_update(only: Option<&str>, except: &[String], dry: bool) -> i32 {
     }
     rc
 }
+const USAGE: &str = "pak — one CLI over open package sources. No other manager required.\n\n  pak doctor | setup-path | version\n  pak search <pkg>\n  pak install <pkg> [--dry-run]\n  pak outdated\n  pak pin <pkg>[@version] | unpin <pkg> | pins\n  pak update [pkg] [--except <pkg>] [--dry-run]\n  pak update pak | self-update [--repo owner/repo] [--dry-run]\n  pak source add|remove|list [url]\n  pak uninstall <pkg>";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let args: Vec<String> = args.into_iter().filter(|a| a != "--dry-run").collect();
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
-    let arg = args.get(1).map(|s| s.as_str());
-    let rc = match cmd {
-        "doctor" => cmd_doctor(),
-        "setup-path" => cmd_setup_path(),
-        "search" => arg.map(cmd_search).unwrap_or(2),
-        "install" => arg.map(|p| cmd_install(p, dry)).unwrap_or(2),
-        "outdated" => cmd_outdated(),
-        "self-update" => {
-            let repo = args.windows(2).find(|w| w[0] == "--repo").map(|w| w[1].as_str());
-            cmd_self_update(repo, dry)
-        }
-        "update" if arg == Some("pak") => cmd_self_update(None, dry),
-        "update" => {
-            let except: Vec<String> = args.windows(2)
-                .filter(|w| w[0] == "--except").map(|w| w[1].clone()).collect();
-            let only = arg.filter(|a| !a.starts_with("--"));
-            cmd_update(only, &except, dry)
-        }
-        "pin" | "unpin" => {
-            let Some(pkg) = arg else { return ExitCode::from(2) };
+    match cli::parse(&args) {
+        Ok(cmd) => ExitCode::from(run(cmd) as u8),
+        Err(e) => { eprintln!("pak: {e}"); ExitCode::from(2) }
+    }
+}
+
+fn run(cmd: cli::Cmd) -> i32 {
+    use cli::Cmd;
+    match cmd {
+        Cmd::Help => { println!("{USAGE}"); 0 }
+        Cmd::Version => { println!("pak {VERSION}"); 0 }
+        Cmd::Doctor => cmd_doctor(),
+        Cmd::SetupPath => cmd_setup_path(),
+        Cmd::Search(p) => cmd_search(&p),
+        Cmd::Install { pkg, dry } => cmd_install(&pkg, dry),
+        Cmd::Outdated => cmd_outdated(),
+        Cmd::SelfUpdate { repo, dry } => cmd_self_update(repo.as_deref(), dry),
+        Cmd::Update { only, except, dry } => cmd_update(only.as_deref(), &except, dry),
+        Cmd::Pin(pkg) => {
             let mut cfg = load();
-            if cmd == "pin" {
-                let (n, v) = pkg.split_once('@').map(|(n, v)| (n, Some(v.to_string())))
-                    .unwrap_or((pkg, None));
-                cfg.pins.insert(n.to_string(), v);
-                println!("pak: pinned {pkg}");
-            } else { cfg.pins.remove(pkg); println!("pak: unpinned {pkg}"); }
+            let (n, v) = pkg.split_once('@').map(|(n, v)| (n, Some(v.to_string())))
+                .unwrap_or((pkg.as_str(), None));
+            cfg.pins.insert(n.to_string(), v);
+            println!("pak: pinned {pkg}");
             save(&cfg); 0
         }
-        "pins" => { println!("{}", serde_json::to_string_pretty(&load().pins).unwrap()); 0 }
-        "source" => {
+        Cmd::Unpin(pkg) => {
             let mut cfg = load();
-            match (arg, args.get(2)) {
-                (Some("add"), Some(url)) => { if !cfg.sources.contains(url) { cfg.sources.push(url.clone()); save(&cfg); }
-                    println!("pak: source added: {url}"); 0 }
-                (Some("remove"), Some(url)) => { cfg.sources.retain(|s| s != url); save(&cfg);
-                    println!("pak: source removed: {url}"); 0 }
-                _ => { println!("{}", if cfg.sources.is_empty() { "pak: no custom sources".into() }
-                        else { cfg.sources.join("\n") }); 0 }
-            }
+            cfg.pins.remove(&pkg);
+            println!("pak: unpinned {pkg}");
+            save(&cfg); 0
         }
-        "uninstall" => {
-            let Some(pkg) = arg else { return ExitCode::from(2) };
+        Cmd::Pins => { println!("{}", serde_json::to_string_pretty(&load().pins).unwrap()); 0 }
+        Cmd::SourceAdd(url) => {
             let mut cfg = load();
-            if let Some(inst) = cfg.installed.remove(pkg) {
-                // Remove the shims this package actually created (ripgrep's
-                // is rg.cmd, not ripgrep.cmd), plus any legacy shim whose
-                // contents point into the install dir.
-                let mut names: Vec<String> = inst.bins.clone();
-                names.push(pkg.to_string());
-                for name in &names {
-                    let _ = fs::remove_file(shims().join(name));
-                    let _ = fs::remove_file(shims().join(format!("{name}.cmd")));
-                }
-                if !inst.dir.is_empty() {
-                    if let Ok(rd) = fs::read_dir(shims()) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            if fs::read_to_string(&p)
-                                .map(|c| c.contains(&inst.dir)).unwrap_or(false) {
-                                let _ = fs::remove_file(&p);
-                            }
-                        }
+            if !cfg.sources.contains(&url) { cfg.sources.push(url.clone()); save(&cfg); }
+            println!("pak: source added: {url}"); 0
+        }
+        Cmd::SourceRemove(url) => {
+            let mut cfg = load();
+            cfg.sources.retain(|s| s != &url); save(&cfg);
+            println!("pak: source removed: {url}"); 0
+        }
+        Cmd::SourceList => {
+            let cfg = load();
+            println!("{}", if cfg.sources.is_empty() { "pak: no custom sources".into() }
+                           else { cfg.sources.join("\n") }); 0
+        }
+        Cmd::Uninstall(pkg) => cmd_uninstall(&pkg),
+    }
+}
+
+fn cmd_uninstall(pkg: &str) -> i32 {
+    let mut cfg = load();
+    if let Some(inst) = cfg.installed.remove(pkg) {
+        // Remove the shims this package actually created (ripgrep's
+        // is rg.cmd, not ripgrep.cmd), plus any legacy shim whose
+        // contents point into the install dir.
+        let mut names: Vec<String> = inst.bins.clone();
+        names.push(pkg.to_string());
+        for name in &names {
+            let _ = fs::remove_file(shims().join(name));
+            let _ = fs::remove_file(shims().join(format!("{name}.cmd")));
+        }
+        if !inst.dir.is_empty() {
+            if let Ok(rd) = fs::read_dir(shims()) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if fs::read_to_string(&p)
+                        .map(|c| c.contains(&inst.dir)).unwrap_or(false) {
+                        let _ = fs::remove_file(&p);
                     }
                 }
-                let _ = fs::remove_dir_all(&inst.dir);
-                save(&cfg); println!("pak: {pkg} removed"); 0
-            } else { println!("pak: {pkg} is not installed by pak"); 1 }
+            }
         }
-        _ => {
-            println!("pak — one CLI over open package sources. No other manager required.\n\n  pak doctor | setup-path\n  pak search <pkg>\n  pak install <pkg> [--dry-run]\n  pak outdated\n  pak pin <pkg>[@version] | unpin <pkg> | pins\n  pak update [pkg] [--except <pkg>]\n  pak update pak | self-update [--repo owner/repo]\n  pak source add|remove|list [url]\n  pak uninstall <pkg>");
-            0
-        }
-    };
-    ExitCode::from(rc as u8)
+        let _ = fs::remove_dir_all(&inst.dir);
+        save(&cfg); println!("pak: {pkg} removed"); 0
+    } else { println!("pak: {pkg} is not installed by pak"); 1 }
 }
 #[cfg(test)]
 mod tests {
