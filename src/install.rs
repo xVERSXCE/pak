@@ -1,7 +1,7 @@
 //! Install and update. A package counts as installed only if every command
 //! its manifest names is really there; otherwise nothing is kept.
 use crate::config::{self, Config, Installed};
-use crate::files::{self, check_name, valid_name};
+use crate::files::{self, check_name, safe_version, valid_name};
 use crate::net::Fetch;
 use crate::sources::{self, ScoopManifest};
 use sha2::{Digest, Sha256};
@@ -105,14 +105,45 @@ fn unpack(staging: &Path, file: &str, bytes: &[u8], bins: &[(String, String)])
         .collect()
 }
 
+/// The paths (relative to the app folder) a manifest wants kept across updates.
+/// Scoop writes them as "a", ["a","b"] or [["a","stored-as"]].
+fn persisted(value: &serde_json::Value) -> Result<Vec<PathBuf>, String> {
+    let items = match value { serde_json::Value::Array(a) => a.clone(), one => vec![one.clone()] };
+    items.iter().map(|item| {
+        let text = item.as_str().or_else(|| item[0].as_str()).unwrap_or("").replace('\\', "/");
+        let path = PathBuf::from(&text);
+        let contained = !text.is_empty() && !text.contains(':')
+            && path.components().all(|c| matches!(c, Component::Normal(_)));
+        if contained { Ok(path) } else { Err(format!("unsafe persist entry '{text}' in manifest")) }
+    }).collect()
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = to.parent() { fs::create_dir_all(parent)?; }
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 pub struct Outcome { pub version: String, pub source: String, pub notes: Vec<String> }
 
 pub fn install(home: &Path, fetch: Fetch, name: &str, dry: bool) -> Result<Outcome, String> {
     check_name(name)?;
     let mut cfg = config::load(home)?;
+    // Windows folders ignore case, so "Gron" and "gron" are one package.
+    let name = cfg.installed.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()
+        .unwrap_or_else(|| name.to_string());
+    let name = name.as_str();
     let (src, m) = sources::scoop_manifest(fetch, name)?
         .ok_or_else(|| format!("'{name}' not in scoop buckets"))?;
-    if !valid_name(&m.version) {
+    if !safe_version(&m.version) {
         return Err(format!("{name}: manifest has an unusable version '{}'", m.version));
     }
     if m.runs_installer() {
@@ -129,6 +160,9 @@ pub fn install(home: &Path, fetch: Fetch, name: &str, dry: bool) -> Result<Outco
     let package = files::package_dir(home, name);
     let dest = package.join(&m.version);
     let keeps_data = m.persist.is_some();
+    let persist = match &m.persist { Some(v) => persisted(v)?, None => vec![] };
+    let previous = cfg.installed.get(name).filter(|i| safe_version(&i.version))
+        .map(|i| package.join(&i.version));
     println!("pak: {name} {} from {src}\n  {url}", m.version);
     let mut done = Outcome { version: m.version.clone(), source: src.clone(), notes: vec![] };
     if dry { return Ok(done); }
@@ -151,10 +185,26 @@ pub fn install(home: &Path, fetch: Fetch, name: &str, dry: bool) -> Result<Outco
     }
 
     let staging = package.join(format!(".new-{}", m.version));
+    // The folder being replaced is kept here until everything else succeeded.
+    let aside = package.join(format!(".old-{}", m.version));
     let _ = fs::remove_dir_all(&staging);
+    let had_dest = dest.exists();
     let placed = unpack(&staging, &file, &bytes, &bins).and_then(|found| {
-        files::remove_dir(&dest)?;
-        fs::rename(&staging, &dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        if let Some(previous) = &previous {
+            for rel in persist.iter().filter(|rel| previous.join(rel).exists()) {
+                copy_tree(&previous.join(rel), &staging.join(rel)).map_err(|e| format!(
+                    "cannot carry over settings '{}' ({e}). Nothing changed.", rel.display()))?;
+            }
+        }
+        if had_dest {
+            files::remove_dir(&aside)?;
+            fs::rename(&dest, &aside).map_err(|e| format!(
+                "cannot replace {} ({e}). Close the program and try again.", dest.display()))?;
+        }
+        if let Err(e) = fs::rename(&staging, &dest) {
+            if had_dest { let _ = fs::rename(&aside, &dest); }
+            return Err(format!("cannot create {}: {e}", dest.display()));
+        }
         Ok(found)
     });
     let found = match placed {
@@ -166,14 +216,40 @@ pub fn install(home: &Path, fetch: Fetch, name: &str, dry: bool) -> Result<Outco
         }
     };
 
-    let mut shim_names = vec![];
-    for (rel, alias) in &found {
-        let shim = files::make_shim(home, alias, &dest.join(rel))?;
-        println!("pak: shim -> {}", shim.display());
-        shim_names.push(alias.clone());
-    }
-    // Commands the previous version had and this one does not.
+    let shim_names: Vec<String> = found.iter().map(|(_, alias)| alias.clone()).collect();
     let current: Vec<PathBuf> = shim_names.iter().map(|a| files::shim_path(home, a)).collect();
+    let before: Vec<Option<Vec<u8>>> = current.iter().map(|p| fs::read(p).ok()).collect();
+    for (alias, path) in shim_names.iter().zip(&current) {
+        if path.is_file() && !files::points_into(path, &package) {
+            done.notes.push(format!("command '{alias}' belonged to something else and now starts {name}"));
+        }
+    }
+    cfg.installed.insert(name.to_string(), Installed {
+        version: m.version.clone(), source: src,
+        dir: dest.to_string_lossy().to_string(), bins: shim_names });
+    let committed = found.iter()
+        .try_for_each(|(rel, alias)| {
+            let shim = files::make_shim(home, alias, &dest.join(rel))?;
+            println!("pak: shim -> {}", shim.display());
+            Ok(())
+        })
+        .and_then(|()| config::save(home, &cfg));
+    if let Err(e) = committed {
+        for (path, content) in current.iter().zip(before) {
+            match content {
+                Some(c) => { let _ = fs::write(path, c); }
+                None => { let _ = fs::remove_file(path); }
+            }
+        }
+        let removed = files::remove_dir(&dest);
+        if had_dest && (removed.is_err() || fs::rename(&aside, &dest).is_err()) {
+            return Err(format!("{e}. The previous files are in {}", aside.display()));
+        }
+        let _ = fs::remove_dir(&package);
+        return Err(format!("{e}. Nothing changed."));
+    }
+
+    // Commands the previous version had and this one does not.
     if let Ok(rd) = fs::read_dir(files::shims(home)) {
         for e in rd.flatten() {
             if !current.contains(&e.path()) && files::points_into(&e.path(), &package) {
@@ -181,16 +257,11 @@ pub fn install(home: &Path, fetch: Fetch, name: &str, dry: bool) -> Result<Outco
             }
         }
     }
-    cfg.installed.insert(name.to_string(), Installed {
-        version: m.version.clone(), source: src,
-        dir: dest.to_string_lossy().to_string(), bins: shim_names });
-    config::save(home, &cfg)?;
-
     let old: Vec<PathBuf> = fs::read_dir(&package).map(|rd| rd.flatten().map(|e| e.path())
         .filter(|p| p.is_dir() && *p != dest).collect()).unwrap_or_default();
     for dir in old {
-        if keeps_data {
-            done.notes.push(format!("kept {} (this app stores settings there)", dir.display()));
+        if keeps_data && dir != aside {
+            done.notes.push(format!("kept {} (settings were copied to the new version)", dir.display()));
         } else if let Err(e) = files::remove_dir(&dir) {
             done.notes.push(format!("old version not removed: {e}"));
         }
@@ -355,6 +426,41 @@ mod tests {
         assert!(install(&h.0, &fake(gron("1", r#","persist":"cfg""#)), "gron", false).is_err());
         assert_eq!(update(&h.0, &fake(gron("2", r#","persist":"cfg""#)), None, &[], false), 0);
         assert_eq!(fs::read_to_string(package.join("1/cfg")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(package.join("2/cfg")).unwrap(), "mine");
+    }
+    #[test] fn failed_shim_or_save_rolls_back() {
+        for version in ["2", "1"] { // an update and a reinstall of the same version
+            let h = TempHome::new();
+            install(&h.0, &fake(gron("1", "")), "gron", false).unwrap();
+            let package = files::package_dir(&h.0, "gron");
+            fs::write(package.join("1/marker"), "old").unwrap();
+            let shim = fs::read(files::shim_path(&h.0, "gron")).unwrap();
+            fs::create_dir_all(files::shim_path(&h.0, "extra")).unwrap(); // cannot be written
+            let two = fake(bucket("gron", version, "https://x/b.zip",
+                zip_of(&["gron.exe", "extra.exe"]), r#","bin":["gron.exe","extra.exe"]"#));
+            assert!(install(&h.0, &two, "gron", false).is_err());
+            assert_eq!(fs::read_to_string(package.join("1/marker")).unwrap(), "old");
+            assert_eq!(fs::read(files::shim_path(&h.0, "gron")).unwrap(), shim);
+            assert_eq!(config::load(&h.0).unwrap().installed["gron"].version, "1");
+            assert_eq!(fs::read_dir(&package).unwrap().count(), 1, "{version}");
+        }
+    }
+    #[test] fn names_differing_in_case_are_one_package() {
+        let h = TempHome::new();
+        install(&h.0, &fake(gron("1", "")), "gron", false).unwrap();
+        install(&h.0, &fake(gron("2", "")), "gron", false).unwrap();
+        // The bucket only knows "gron"; the stored name is what gets looked up.
+        install(&h.0, &fake(gron("3", "")), "GRON", false).unwrap();
+        let installed = config::load(&h.0).unwrap().installed;
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed["gron"].version, "3");
+    }
+    #[test] fn unusual_but_safe_versions_install() {
+        let h = TempHome::new();
+        let mut f = gron("1", "");
+        f[0].1 = String::from_utf8(f[0].1.clone()).unwrap()
+            .replace(r#""version":"1""#, r#""version":"1.0~rc 1,2""#).into_bytes();
+        install(&h.0, &fake(f), "gron", false).unwrap();
     }
     #[test] fn dry_run_touches_nothing() {
         let h = TempHome::new();

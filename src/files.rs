@@ -6,9 +6,23 @@ use std::path::{Path, PathBuf};
 /// Package names, versions and shim names become path components, so only
 /// plain names are allowed: no separators, no "..", no leading dot.
 pub fn valid_name(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('.') && !s.starts_with('-') && !s.ends_with('.')
+    !reserved(s) && !s.is_empty() && !s.starts_with('.') && !s.starts_with('-') && !s.ends_with('.')
         && !s.contains("..")
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+/// Device names Windows treats specially, with or without an extension.
+fn reserved(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.ends_with(|c: char| ('1'..='9').contains(&c)))
+}
+/// Versions are freer than names: anything that is one harmless folder name.
+/// '%' is excluded because shims are batch files.
+pub fn safe_version(s: &str) -> bool {
+    !s.is_empty() && !reserved(s) && !s.starts_with('.') && !s.ends_with(['.', ' '])
+        && !s.contains("..")
+        && !s.chars().any(|c| c.is_control() || "/\\:*?\"<>|%".contains(c))
 }
 pub fn check_name(s: &str) -> Result<(), String> {
     if valid_name(s) { Ok(()) } else { Err(format!("'{s}' is not a valid package name")) }
@@ -17,8 +31,12 @@ pub fn check_name(s: &str) -> Result<(), String> {
 pub fn shims(home: &Path) -> PathBuf { home.join("shims") }
 pub fn package_dir(home: &Path, name: &str) -> PathBuf { home.join("apps").join(name) }
 pub fn shim_path(home: &Path, alias: &str) -> PathBuf {
-    let stem = Path::new(alias).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    shims(home).join(if cfg!(windows) { format!("{stem}.cmd") } else { stem })
+    // Only a program extension is dropped: "python3.11" stays "python3.11".
+    let stem = match alias.rsplit_once('.') {
+        Some((s, e)) if ["exe", "cmd", "bat"].iter().any(|x| e.eq_ignore_ascii_case(x)) => s,
+        _ => alias,
+    };
+    shims(home).join(if cfg!(windows) { format!("{stem}.cmd") } else { stem.to_string() })
 }
 
 fn norm(p: &Path) -> String {
@@ -55,10 +73,15 @@ pub fn make_shim(home: &Path, alias: &str, target: &Path) -> Result<PathBuf, Str
 /// comes first: Windows refuses it while a file inside is open, so in that
 /// case nothing has been deleted yet.
 pub fn remove_dir(dir: &Path) -> Result<(), String> {
-    if !dir.exists() { return Ok(()); }
     let mut trash_name = std::ffi::OsString::from(".removing-");
     trash_name.push(dir.file_name().unwrap_or_default());
     let trash = dir.with_file_name(trash_name);
+    // Left over from a removal that failed halfway.
+    if trash.exists() {
+        fs::remove_dir_all(&trash).map_err(|e| format!(
+            "could not delete {} ({e}). Close the program and try again.", trash.display()))?;
+    }
+    if !dir.exists() { return Ok(()); }
     fs::rename(dir, &trash).map_err(|e| format!(
         "cannot remove {} ({e}). Close the program and try again.", dir.display()))?;
     if let Err(e) = fs::remove_dir_all(&trash) {
@@ -85,16 +108,17 @@ pub fn uninstall(home: &Path, pkg: &str) -> Result<String, String> {
         note = format!("\n  its files were not deleted, remove by hand: {}", inst.dir);
         PathBuf::from(&inst.dir)
     };
-    for alias in inst.bins.iter().map(String::as_str).chain([pkg]) {
-        if !valid_name(alias) { continue; }
-        let shim = shim_path(home, alias);
-        if points_into(&shim, &dir) {
-            fs::remove_file(&shim).map_err(|e| format!("cannot remove {}: {e}", shim.display()))?;
-        }
-    }
-    if let Ok(rd) = fs::read_dir(shims(home)) {
-        for e in rd.flatten() {
-            if points_into(&e.path(), &dir) { let _ = fs::remove_file(e.path()); }
+    // A stored folder outside apps/ is never used to decide which shims go.
+    let apps = norm(&home.join("apps")) + std::path::MAIN_SEPARATOR_STR;
+    if norm(&dir).starts_with(&apps) || (!valid_name(pkg) && dir.starts_with(home)) {
+        if let Ok(rd) = fs::read_dir(shims(home)) {
+            for e in rd.flatten() {
+                if !points_into(&e.path(), &dir) { continue; }
+                // The files are gone already, so the entry must go as well.
+                if let Err(err) = fs::remove_file(e.path()) {
+                    note += &format!("\n  remove by hand: {} ({err})", e.path().display());
+                }
+            }
         }
     }
     cfg.installed.remove(pkg);
@@ -163,6 +187,36 @@ pub mod tests {
         uninstall(&h.0, "gron").unwrap();
         assert!(!package_dir(&h.0, "gron").exists());
         assert!(!shim_path(&h.0, "gron").exists());
+    }
+    #[test] fn leftover_of_a_failed_removal_is_not_forgotten() {
+        let h = TempHome::new();
+        let dir = seed(&h.0, "gron", "1", &["gron"]);
+        let package = package_dir(&h.0, "gron");
+        fs::rename(&package, h.0.join("apps/.removing-gron")).unwrap();
+        uninstall(&h.0, "gron").unwrap();
+        assert!(!h.0.join("apps/.removing-gron").exists() && !dir.exists());
+    }
+    #[test] fn dotted_command_names_and_reserved_names() {
+        let h = TempHome::new();
+        let s = |a: &str| shim_path(&h.0, a).file_name().unwrap().to_string_lossy().to_string();
+        let ext = if cfg!(windows) { ".cmd" } else { "" };
+        assert_eq!(s("python3.11"), format!("python3.11{ext}"));
+        assert_eq!(s("jq.exe"), format!("jq{ext}"));
+        for n in ["con", "NUL", "com1", "aux.txt"] { assert!(!valid_name(n), "{n}"); }
+        assert!(valid_name("console") && valid_name("com10"));
+        for v in ["..", "a/b", "1%X%", "1.", "a:b"] { assert!(!safe_version(v), "{v}"); }
+    }
+    #[cfg(windows)]
+    #[test] fn uninstall_does_not_follow_junctions() {
+        let h = TempHome::new();
+        let dir = seed(&h.0, "gron", "1", &["gron"]);
+        let outside = h.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"])
+            .arg(dir.join("link")).arg(&outside).output().unwrap().status.success());
+        uninstall(&h.0, "gron").unwrap();
+        assert!(outside.join("keep").exists());
     }
     #[test] fn uninstall_keeps_shims_of_other_packages() {
         let h = TempHome::new();

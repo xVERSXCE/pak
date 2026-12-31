@@ -9,12 +9,17 @@ use std::path::Path;
 
 pub fn asset_matches(name: &str) -> bool {
     let n = name.to_lowercase();
-    let os_ok = if cfg!(windows) { n.contains("windows") || n.ends_with(".exe") }
-        else if cfg!(target_os = "macos") { n.contains("macos") || n.contains("darwin") }
+    // On Windows the download replaces pak.exe, so only the exact name counts.
+    if cfg!(windows) {
+        let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+        return n == format!("pak-windows-{arch}.exe");
+    }
+    let os_ok = if cfg!(target_os = "macos") { n.contains("macos") || n.contains("darwin") }
         else { n.contains("linux") };
     let arch_ok = if cfg!(target_arch = "x86_64") { n.contains("x86_64") || n.contains("x64") || n.contains("amd64") }
         else { n.contains("arm64") || n.contains("aarch64") };
-    os_ok && arch_ok && !n.ends_with(".sha256") && !n.ends_with(".txt")
+    let packed = [".sha256", ".txt", ".zip", ".gz", ".xz", ".tar", ".deb", ".rpm", ".dmg", ".pkg"];
+    os_ok && arch_ok && !packed.iter().any(|e| n.ends_with(e))
 }
 
 pub fn release_url(repo: &str) -> String {
@@ -78,7 +83,10 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
     let _ = fs::remove_file(&old);
     fs::rename(exe, &old).map_err(|e| format!("could not replace binary: {e}"))?;
     if let Err(e) = fs::rename(&staging, exe) {
-        let _ = fs::rename(&old, exe);
+        if fs::rename(&old, exe).is_err() {
+            return Err(format!("could not replace binary: {e}. The old one is at {} - rename \
+                                it back by hand.", old.display()));
+        }
         return Err(format!("could not replace binary: {e}"));
     }
     println!("pak: updated to {tag}. Old binary kept at {} until next run.", old.display());
@@ -139,5 +147,7 @@ mod tests {
     #[test] fn asset_selection() {
         assert!(asset_matches(ASSET));
         assert!(!asset_matches("pak-linux-x86_64.sha256"));
+        assert!(!asset_matches("pak-windows-x86_64.zip"));
+        assert!(!asset_matches("pak-linux-x86_64.tar.gz"));
     }
 }

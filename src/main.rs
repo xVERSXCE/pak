@@ -38,12 +38,15 @@ fn get_json(url: &str) -> Result<serde_json::Value, String> {
 
 // ---------- commands ----------
 fn cmd_doctor() -> i32 {
-    let cfg = load();
+    let cfg = config::load(&home());
     println!("pak home: {}", home().display());
     let on_path = std::env::var("PATH").unwrap_or_default().contains(&shims().to_string_lossy().to_string());
     println!("shims:    {} ({})", shims().display(), if on_path { "on PATH" } else { "NOT on PATH — run: pak setup-path" });
     println!("sources:  scoop-main, scoop-extras, winget-pkgs, npm, PyPI, crates.io (custom sources: not supported yet)");
-    println!("installed: {}   pins: {}", cfg.installed.len(), cfg.pins.len());
+    match cfg {
+        Ok(c) => println!("installed: {}   pins: {}", c.installed.len(), c.pins.len()),
+        Err(e) => { println!("config:   PROBLEM - {e}"); return 1; }
+    }
     println!("no other package manager required.");
     0
 }
