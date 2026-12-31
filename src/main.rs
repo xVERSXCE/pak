@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 mod cli;
 mod config;
+mod files;
 use config::{Config, Installed};
 
 fn home() -> PathBuf {
@@ -24,7 +25,7 @@ fn dirs_home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
-fn shims() -> PathBuf { home().join("shims") }
+fn shims() -> PathBuf { files::shims(&home()) }
 /// Reads the config or ends the command: a damaged file is never replaced.
 fn load() -> Config {
     config::load(&home()).unwrap_or_else(|e| { eprintln!("pak: {e}"); std::process::exit(1) })
@@ -132,21 +133,6 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
             let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755)); }
     }
     Ok(())
-}
-fn make_shim(name: &str, target: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(shims()).map_err(|e| e.to_string())?;
-    let stem = Path::new(name).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    if cfg!(windows) {
-        let shim = shims().join(format!("{stem}.cmd"));
-        fs::write(&shim, format!("@echo off\r\n\"{}\" %*\r\n", target.display())).map_err(|e| e.to_string())?;
-        Ok(shim)
-    } else {
-        let shim = shims().join(&stem);
-        fs::write(&shim, format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", target.display())).map_err(|e| e.to_string())?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
-        Ok(shim)
-    }
 }
 fn find_exe(dir: &Path, bin: &str) -> Option<PathBuf> {
     let direct = dir.join(bin);
@@ -333,7 +319,7 @@ fn install_scoop(name: &str, dry: bool) -> Result<Installed, String> {
     for (bin, alias) in &bins {
         match find_exe(&dest, bin) {
             Some(exe) => {
-                println!("pak: shim -> {}", make_shim(alias, &exe)?.display());
+                println!("pak: shim -> {}", files::make_shim(&home(), alias, &exe)?.display());
                 shim_names.push(alias.clone());
             }
             None => println!("pak: warning — bin '{bin}' not found in {}", dest.display()),
@@ -512,7 +498,7 @@ fn run(cmd: cli::Cmd) -> i32 {
             println!("{}", if cfg.sources.is_empty() { "pak: no custom sources".into() }
                            else { format!("(not used yet)\n{}", cfg.sources.join("\n")) }); 0
         }
-        Cmd::Uninstall(pkg) => cmd_uninstall(&pkg),
+        Cmd::Uninstall(pkg) => report(files::uninstall(&home(), &pkg)),
     }
 }
 
@@ -523,33 +509,6 @@ fn report(r: Result<String, String>) -> i32 {
     }
 }
 
-fn cmd_uninstall(pkg: &str) -> i32 {
-    let mut cfg = load();
-    if let Some(inst) = cfg.installed.remove(pkg) {
-        // Remove the shims this package actually created (ripgrep's
-        // is rg.cmd, not ripgrep.cmd), plus any legacy shim whose
-        // contents point into the install dir.
-        let mut names: Vec<String> = inst.bins.clone();
-        names.push(pkg.to_string());
-        for name in &names {
-            let _ = fs::remove_file(shims().join(name));
-            let _ = fs::remove_file(shims().join(format!("{name}.cmd")));
-        }
-        if !inst.dir.is_empty() {
-            if let Ok(rd) = fs::read_dir(shims()) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if fs::read_to_string(&p)
-                        .map(|c| c.contains(&inst.dir)).unwrap_or(false) {
-                        let _ = fs::remove_file(&p);
-                    }
-                }
-            }
-        }
-        let _ = fs::remove_dir_all(&inst.dir);
-        save(&cfg); println!("pak: {pkg} removed"); 0
-    } else { println!("pak: {pkg} is not installed by pak"); 1 }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

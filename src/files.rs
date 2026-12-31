@@ -1,0 +1,176 @@
+//! Everything that creates or deletes files under PAK_HOME.
+use crate::config;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Package names, versions and shim names become path components, so only
+/// plain names are allowed: no separators, no "..", no leading dot.
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('.') && !s.starts_with('-') && !s.ends_with('.')
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+pub fn check_name(s: &str) -> Result<(), String> {
+    if valid_name(s) { Ok(()) } else { Err(format!("'{s}' is not a valid package name")) }
+}
+
+pub fn shims(home: &Path) -> PathBuf { home.join("shims") }
+pub fn package_dir(home: &Path, name: &str) -> PathBuf { home.join("apps").join(name) }
+pub fn shim_path(home: &Path, alias: &str) -> PathBuf {
+    let stem = Path::new(alias).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    shims(home).join(if cfg!(windows) { format!("{stem}.cmd") } else { stem })
+}
+
+fn norm(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s }
+}
+
+/// True if the shim starts a program inside `dir`. A shim that points
+/// anywhere else belongs to someone else.
+pub fn points_into(shim: &Path, dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(shim) else { return false };
+    let Some(target) = text.split('"').nth(1) else { return false };
+    let mut prefix = norm(dir);
+    prefix.push(std::path::MAIN_SEPARATOR);
+    let target = norm(Path::new(target));
+    target.strip_prefix(&prefix).is_some_and(|rest| !rest.contains(".."))
+}
+
+pub fn make_shim(home: &Path, alias: &str, target: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(shims(home)).map_err(|e| e.to_string())?;
+    let shim = shim_path(home, alias);
+    let body = if cfg!(windows) {
+        format!("@echo off\r\n\"{}\" %*\r\n", target.display())
+    } else {
+        format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", target.display())
+    };
+    fs::write(&shim, body).map_err(|e| e.to_string())?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+    Ok(shim)
+}
+
+/// Deletes a package directory completely or reports why not. The rename
+/// comes first: Windows refuses it while a file inside is open, so in that
+/// case nothing has been deleted yet.
+fn remove_package_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() { return Ok(()); }
+    let mut trash_name = std::ffi::OsString::from(".removing-");
+    trash_name.push(dir.file_name().unwrap_or_default());
+    let trash = dir.with_file_name(trash_name);
+    fs::rename(dir, &trash).map_err(|e| format!(
+        "cannot remove {} ({e}). Close the program and try again.", dir.display()))?;
+    if let Err(e) = fs::remove_dir_all(&trash) {
+        let _ = fs::rename(&trash, dir);
+        return Err(format!("could not delete everything in {} ({e}). Close the program \
+                            and try again.", dir.display()));
+    }
+    Ok(())
+}
+
+pub fn uninstall(home: &Path, pkg: &str) -> Result<String, String> {
+    let mut cfg = config::load(home)?;
+    let Some(inst) = cfg.installed.get(pkg).cloned() else {
+        return Err(format!("{pkg} is not installed by pak"));
+    };
+    let mut note = String::new();
+    // Entries written by older versions may hold names with path parts;
+    // their files are left alone rather than deleted on a guess.
+    let dir = if valid_name(pkg) {
+        let dir = package_dir(home, pkg);
+        remove_package_dir(&dir)?;
+        dir
+    } else {
+        note = format!("\n  its files were not deleted, remove by hand: {}", inst.dir);
+        PathBuf::from(&inst.dir)
+    };
+    for alias in inst.bins.iter().map(String::as_str).chain([pkg]) {
+        if !valid_name(alias) { continue; }
+        let shim = shim_path(home, alias);
+        if points_into(&shim, &dir) {
+            fs::remove_file(&shim).map_err(|e| format!("cannot remove {}: {e}", shim.display()))?;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(shims(home)) {
+        for e in rd.flatten() {
+            if points_into(&e.path(), &dir) { let _ = fs::remove_file(e.path()); }
+        }
+    }
+    cfg.installed.remove(pkg);
+    config::save(home, &cfg)?;
+    Ok(format!("{pkg} removed{note}"))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::config::{tests::TempHome, Config, Installed};
+
+    pub fn seed(home: &Path, name: &str, version: &str, bins: &[&str]) -> PathBuf {
+        let dir = package_dir(home, name).join(version);
+        fs::create_dir_all(&dir).unwrap();
+        for b in bins {
+            let exe = dir.join(format!("{b}.exe"));
+            fs::write(&exe, "x").unwrap();
+            make_shim(home, b, &exe).unwrap();
+        }
+        let mut cfg = config::load(home).unwrap();
+        cfg.installed.insert(name.into(), Installed {
+            version: version.into(), source: "test".into(),
+            dir: dir.to_string_lossy().into(), bins: bins.iter().map(|s| s.to_string()).collect() });
+        config::save(home, &cfg).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test] fn bug06_locked_file_keeps_package_and_reports() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let h = TempHome::new();
+        let dir = seed(&h.0, "gron", "1", &["gron"]);
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("gron.exe")).unwrap();
+        assert!(uninstall(&h.0, "gron").is_err());
+        assert!(dir.join("gron.exe").exists());
+        assert!(shim_path(&h.0, "gron").exists());
+        assert!(config::load(&h.0).unwrap().installed.contains_key("gron"));
+        drop(lock);
+        uninstall(&h.0, "gron").unwrap();
+        assert!(!package_dir(&h.0, "gron").exists());
+    }
+    #[test] fn bug07_path_like_names_are_rejected() {
+        for n in ["../bucket/jq", "..\\x", "a/b", ".hidden", "a..b", "", "C:x"] {
+            assert!(check_name(n).is_err(), "{n}");
+        }
+        for n in ["jq", "7zip", "python3.11", "g++", "dos2unix", "oh-my-posh"] {
+            assert!(check_name(n).is_ok(), "{n}");
+        }
+    }
+    #[test] fn bug07_old_traversal_entry_deletes_no_files() {
+        let h = TempHome::new();
+        let victim = h.0.join("bucket");
+        fs::create_dir_all(&victim).unwrap();
+        let mut cfg = Config::default();
+        cfg.installed.insert("../bucket".into(), Installed { version: "1".into(),
+            source: "t".into(), dir: victim.to_string_lossy().into(), bins: vec![] });
+        config::save(&h.0, &cfg).unwrap();
+        uninstall(&h.0, "../bucket").unwrap();
+        assert!(victim.exists());
+    }
+    #[test] fn bug08_uninstall_removes_old_versions_and_package_folder() {
+        let h = TempHome::new();
+        seed(&h.0, "gron", "0.7.1", &["gron"]);
+        fs::create_dir_all(package_dir(&h.0, "gron").join("0.7.0")).unwrap();
+        uninstall(&h.0, "gron").unwrap();
+        assert!(!package_dir(&h.0, "gron").exists());
+        assert!(!shim_path(&h.0, "gron").exists());
+    }
+    #[test] fn uninstall_keeps_shims_of_other_packages() {
+        let h = TempHome::new();
+        seed(&h.0, "tool", "1", &["tool"]);
+        // Another package took over the same command name, and a third one
+        // is literally named like a shim of someone else.
+        seed(&h.0, "other", "1", &["tool"]);
+        uninstall(&h.0, "tool").unwrap();
+        assert!(points_into(&shim_path(&h.0, "tool"), &package_dir(&h.0, "other")));
+    }
+}
