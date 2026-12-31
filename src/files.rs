@@ -51,10 +51,10 @@ pub fn make_shim(home: &Path, alias: &str, target: &Path) -> Result<PathBuf, Str
     Ok(shim)
 }
 
-/// Deletes a package directory completely or reports why not. The rename
+/// Deletes a directory completely or reports why not. The rename
 /// comes first: Windows refuses it while a file inside is open, so in that
 /// case nothing has been deleted yet.
-fn remove_package_dir(dir: &Path) -> Result<(), String> {
+pub fn remove_dir(dir: &Path) -> Result<(), String> {
     if !dir.exists() { return Ok(()); }
     let mut trash_name = std::ffi::OsString::from(".removing-");
     trash_name.push(dir.file_name().unwrap_or_default());
@@ -79,7 +79,7 @@ pub fn uninstall(home: &Path, pkg: &str) -> Result<String, String> {
     // their files are left alone rather than deleted on a guess.
     let dir = if valid_name(pkg) {
         let dir = package_dir(home, pkg);
-        remove_package_dir(&dir)?;
+        remove_dir(&dir)?;
         dir
     } else {
         note = format!("\n  its files were not deleted, remove by hand: {}", inst.dir);

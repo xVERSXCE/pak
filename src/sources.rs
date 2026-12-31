@@ -12,8 +12,8 @@ pub struct ScoopManifest {
     #[serde(default)] hash: Option<serde_json::Value>,
     #[serde(default)] architecture: Option<serde_json::Value>,
     #[serde(default)] bin: Option<serde_json::Value>,
-    #[serde(default)] pub installer: Option<serde_json::Value>,
-    #[serde(default)] pub innosetup: Option<serde_json::Value>,
+    #[serde(default)] installer: Option<serde_json::Value>,
+    #[serde(default)] innosetup: Option<serde_json::Value>,
     #[serde(default)] pub persist: Option<serde_json::Value>,
 }
 impl ScoopManifest {
@@ -29,6 +29,14 @@ impl ScoopManifest {
         let url = pick(&a.get("url").cloned())?;
         let hash = pick(&a.get("hash").cloned());
         Some((url, hash))
+    }
+    /// True if Scoop would run a setup program or script for this package.
+    pub fn runs_installer(&self) -> bool {
+        let arch = if cfg!(target_arch = "x86_64") { "64bit" } else { "arm64" };
+        let per_arch = self.architecture.as_ref().and_then(|a| a.get(arch))
+            .is_some_and(|a| a.get("installer").is_some() || a.get("innosetup").is_some());
+        per_arch || self.installer.is_some()
+            || self.innosetup.as_ref().is_some_and(|v| v.as_bool() != Some(false))
     }
     /// (exe path in the artifact, shim name). Scoop's bin entries are either
     /// "app.exe" or ["app.exe", "alias", ...]; the alias is the command name

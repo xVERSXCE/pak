@@ -5,17 +5,18 @@
 //! installed for pak to work.
 //! Installs verify SHA-256 when the manifest provides one and drop a shim
 //! into ~/.pak/shims — the single folder that goes on PATH once.
-use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod cli;
 mod config;
 mod files;
+mod install;
 mod net;
 mod sources;
-use config::{Config, Installed};
+use config::Config;
+use install::sha256_hex;
 
 fn home() -> PathBuf {
     std::env::var_os("PAK_HOME").map(PathBuf::from)
@@ -40,50 +41,9 @@ fn get_json(url: &str) -> Result<serde_json::Value, String> {
     net::json(&net::http, url).map_err(|e| e.to_string())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new(); h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
 fn download(url: &str) -> Result<Vec<u8>, String> {
     net::http(url).map_err(|e| e.to_string())
 }
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    for i in 0..zip.len() {
-        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-        let Some(rel) = f.enclosed_name().map(|p| p.to_path_buf()) else { continue };
-        let out = dest.join(rel);
-        if f.is_dir() { fs::create_dir_all(&out).map_err(|e| e.to_string())?; continue; }
-        if let Some(parent) = out.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        let mut w = fs::File::create(&out).map_err(|e| e.to_string())?;
-        std::io::copy(&mut f, &mut w).map_err(|e| e.to_string())?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755)); }
-    }
-    Ok(())
-}
-fn find_exe(dir: &Path, bin: &str) -> Option<PathBuf> {
-    let direct = dir.join(bin);
-    if direct.exists() { return Some(direct); }
-    for entry in walk(dir) {
-        if entry.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case(
-            Path::new(bin).file_name().unwrap_or_default().to_string_lossy().as_ref())).unwrap_or(false) {
-            return Some(entry);
-        }
-    }
-    None
-}
-fn walk(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() { out.extend(walk(&p)); } else { out.push(p); }
-        }
-    }
-    out
-}
-
 // ---------- commands ----------
 fn cmd_doctor() -> i32 {
     let cfg = load();
@@ -121,59 +81,6 @@ fn cmd_search(pkg: &str) -> i32 {
         return 1;
     }
     0
-}
-fn install_scoop(name: &str, dry: bool) -> Result<Installed, String> {
-    let (src, m) = sources::scoop_manifest(&net::http, name)?
-        .ok_or_else(|| format!("'{name}' not in scoop buckets"))?;
-    let (url, hash) = m.artifact().ok_or("manifest has no artifact for this architecture")?;
-    println!("pak: {name} {} from {src}\n  {url}", m.version);
-    if dry { return Ok(Installed { version: m.version, source: src,
-                                   dir: String::new(), bins: vec![] }); }
-    let bytes = download(&url)?;
-    if let Some(expected) = &hash {
-        let expected = expected.trim_start_matches("sha256:").to_lowercase();
-        let actual = sha256_hex(&bytes);
-        if actual != expected { return Err(format!("SHA-256 mismatch!\n  expected {expected}\n  actual   {actual}")); }
-        println!("pak: SHA-256 verified");
-    } else { println!("pak: warning — manifest has no hash to verify"); }
-    let dest = home().join("apps").join(name).join(&m.version);
-    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    if url.to_lowercase().ends_with(".zip") || url.to_lowercase().contains(".zip#") {
-        extract_zip(&bytes, &dest)?;
-    } else {
-        let file = url.rsplit('/').next().unwrap_or(name).split('#').next().unwrap_or(name);
-        fs::write(dest.join(file), &bytes).map_err(|e| e.to_string())?;
-    }
-    let bins = if m.bins().is_empty() {
-        vec![(format!("{name}.exe"), name.to_string())]
-    } else { m.bins() };
-    let mut shim_names = vec![];
-    for (bin, alias) in &bins {
-        match find_exe(&dest, bin) {
-            Some(exe) => {
-                println!("pak: shim -> {}", files::make_shim(&home(), alias, &exe)?.display());
-                shim_names.push(alias.clone());
-            }
-            None => println!("pak: warning — bin '{bin}' not found in {}", dest.display()),
-        }
-    }
-    Ok(Installed { version: m.version, source: src,
-                   dir: dest.to_string_lossy().to_string(), bins: shim_names })
-}
-fn cmd_install(pkg: &str, dry: bool) -> i32 {
-    match install_scoop(pkg, dry) {
-        Ok(inst) => {
-            if dry {
-                println!("pak: dry-run — would install {pkg} {} from {}. Nothing installed.",
-                         inst.version, inst.source);
-            } else {
-                let mut cfg = load(); cfg.installed.insert(pkg.to_string(), inst); save(&cfg);
-                println!("pak: {pkg} installed. New terminal if PATH was just set up.");
-            }
-            0
-        }
-        Err(e) => { eprintln!("pak: {e}"); 1 }
-    }
 }
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn asset_matches(name: &str) -> bool {
@@ -231,18 +138,6 @@ fn cmd_self_update(repo_arg: Option<&str>, dry: bool) -> i32 {
     println!("pak: updated to {tag}. Old binary kept at {} until next run.", old.display());
     0
 }
-/// What a pin means for a candidate version: no pin -> update freely;
-/// pin without version -> never update; pin at a version -> update only
-/// to exactly that version, never past it.
-fn pin_blocks(cfg: &Config, name: &str, candidate: &str) -> Option<String> {
-    match cfg.pins.get(name) {
-        None => None,
-        Some(None) => Some(format!("{name} pinned — skipping")),
-        Some(Some(v)) if v != candidate =>
-            Some(format!("{name} pinned at {v} — not updating to {candidate}")),
-        Some(Some(_)) => None,
-    }
-}
 fn cmd_outdated() -> i32 {
     let cfg = load();
     // pak checks itself first.
@@ -275,31 +170,6 @@ fn cmd_outdated() -> i32 {
     }
     0
 }
-fn cmd_update(only: Option<&str>, except: &[String], dry: bool) -> i32 {
-    let cfg = load();
-    let names: Vec<String> = match only {
-        Some(n) => vec![n.to_string()],
-        None => cfg.installed.keys().cloned().collect(),
-    };
-    let mut rc = 0;
-    for name in names {
-        if except.contains(&name) {
-            println!("pak: {name} excluded — skipping"); continue;
-        }
-        let current = cfg.installed.get(&name).map(|i| i.version.clone());
-        match sources::scoop_manifest(&net::http, &name) {
-            Ok(Some((_, m))) if Some(&m.version) == current.as_ref() =>
-                println!("pak: {name} {} already current", m.version),
-            Ok(Some((_, m))) => match pin_blocks(&cfg, &name, &m.version) {
-                Some(why) => println!("pak: {why}"),
-                None => { rc |= cmd_install(&name, dry); }
-            },
-            Ok(None) => { println!("pak: {name} not found in sources"); rc = 1; }
-            Err(e) => { eprintln!("pak: {name}: {e}"); rc = 1; }
-        }
-    }
-    rc
-}
 const USAGE: &str = "pak — one CLI over open package sources. No other manager required.\n\n  pak doctor | setup-path | version\n  pak search <pkg>\n  pak install <pkg> [--dry-run]\n  pak outdated\n  pak pin <pkg>[@version] | unpin <pkg> | pins\n  pak update [pkg] [--except <pkg>] [--dry-run]\n  pak update pak | self-update [--repo owner/repo] [--dry-run]\n  pak source list | remove <url>   (custom sources: not supported yet)\n  pak uninstall <pkg>";
 
 fn main() -> ExitCode {
@@ -318,10 +188,11 @@ fn run(cmd: cli::Cmd) -> i32 {
         Cmd::Doctor => cmd_doctor(),
         Cmd::SetupPath => cmd_setup_path(),
         Cmd::Search(p) => cmd_search(&p),
-        Cmd::Install { pkg, dry } => cmd_install(&pkg, dry),
+        Cmd::Install { pkg, dry } => install::run_install(&home(), &net::http, &pkg, dry),
         Cmd::Outdated => cmd_outdated(),
         Cmd::SelfUpdate { repo, dry } => cmd_self_update(repo.as_deref(), dry),
-        Cmd::Update { only, except, dry } => cmd_update(only.as_deref(), &except, dry),
+        Cmd::Update { only, except, dry } =>
+            install::update(&home(), &net::http, only.as_deref(), &except, dry),
         Cmd::Pin(spec) => report(config::pin(&home(), &spec)),
         Cmd::Unpin(spec) => report(config::unpin(&home(), &spec)),
         Cmd::Pins => { println!("{}", serde_json::to_string_pretty(&load().pins).unwrap()); 0 }
@@ -346,21 +217,8 @@ fn report(r: Result<String, String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn sha256_known_vector() {
-        assert_eq!(sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    }
     #[test] fn asset_selection() {
         assert!(asset_matches(if cfg!(windows) { "pak-windows-x86_64.exe" } else { "pak-linux-x86_64" }));
         assert!(!asset_matches("pak-linux-x86_64.sha256"));
-    }
-    #[test] fn pin_version_is_evaluated() {
-        let mut cfg = Config::default();
-        assert!(pin_blocks(&cfg, "python", "3.13").is_none());
-        cfg.pins.insert("python".into(), None);
-        assert!(pin_blocks(&cfg, "python", "3.13").is_some());
-        cfg.pins.insert("python".into(), Some("3.11.9".into()));
-        assert!(pin_blocks(&cfg, "python", "3.13").is_some());
-        assert!(pin_blocks(&cfg, "python", "3.11.9").is_none());
     }
 }
