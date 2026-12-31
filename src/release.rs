@@ -1,9 +1,11 @@
 //! Signed release manifests (Ed25519). Also compiled into tools/pak-sign, so
 //! signer and verifier share one format. install.ps1 implements the same.
 //!
-//!   <asset>.manifest      exactly four lines, each ending in "\n":
+//!   <asset>.release       exactly four lines, each ending in "\n":
 //!                         product=pak / version=X.Y.Z / asset=<name> / sha256=<hex>
-//!   <asset>.manifest.sig  128 hex digits: signature over the manifest's bytes
+//!   <asset>.release.sig   128 hex digits: signature over the release file's bytes
+//! Not "<asset>.manifest": Windows reads that name beside an .exe as an
+//! application manifest and refuses to start the program.
 use ed25519_dalek::{Signature, VerifyingKey};
 
 /// The only key releases are accepted from (64 hex digits). Empty means no
@@ -80,4 +82,25 @@ pub fn verify(key_hex: &str, manifest: &[u8], signature: &[u8], asset: &str)
     let sha256 = field("sha256=", sha256).ok_or_else(bad)?;
     hex_decode::<32>(sha256.as_bytes()).ok_or_else(bad)?;
     Ok(Manifest { version, version_text: version_text.into(), sha256: sha256.into() })
+}
+
+/// File names of the signed metadata beside `<asset>`: (release, signature).
+pub fn metadata_names(asset: &str) -> (String, String) {
+    (format!("{asset}.release"), format!("{asset}.release.sig"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::metadata_names;
+
+    #[test]
+    fn metadata_names_are_not_sxs_manifests() {
+        let (meta, sig) = metadata_names("pak-windows-x86_64.exe");
+        assert_eq!(meta, "pak-windows-x86_64.exe.release");
+        assert_eq!(sig, "pak-windows-x86_64.exe.release.sig");
+        // Windows treats <exe>.manifest beside an exe as a side-by-side manifest.
+        for name in [&meta, &sig] {
+            assert!(!name.ends_with(".manifest") && !name.ends_with(".manifest.sig"), "{name}");
+        }
+    }
 }

@@ -72,7 +72,8 @@ Put the printed public key into `RELEASE_KEY` in `src/release.rs` and
    Older releases are then refused, and `cargo test` fails if the two differ.
 2. Run `cargo test`, then `scripts\make-release.ps1` (asks for the passphrase).
 3. Tag `v<version>` and attach the three files from `dist\`: the `.exe`, its
-   `.manifest` and its `.manifest.sig`.
+   `.release` and its `.release.sig` (not `.manifest`: Windows reads that name as a
+   side-by-side manifest and will not start the exe).
 
 ## Commands
 

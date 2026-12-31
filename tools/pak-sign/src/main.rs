@@ -58,7 +58,7 @@ fn outside_repository(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Writes <file>.manifest and <file>.manifest.sig.
+/// Writes <file>.release and <file>.release.sig.
 fn sign(key: &SigningKey, version: &str, file: &Path) -> Result<(), String> {
     release::parse_version(version).ok_or("the version must be X.Y.Z")?;
     let name = file.file_name().and_then(|n| n.to_str()).ok_or("bad file name")?;
@@ -68,9 +68,9 @@ fn sign(key: &SigningKey, version: &str, file: &Path) -> Result<(), String> {
     // Check with the very code pak.exe uses.
     release::verify(&hex(key.verifying_key().as_bytes()), manifest.as_bytes(),
                     signature.as_bytes(), name)?;
-    let target = |ext: &str| file.with_file_name(format!("{name}.{ext}"));
-    fs::write(target("manifest"), manifest).map_err(|e| e.to_string())?;
-    fs::write(target("manifest.sig"), signature).map_err(|e| e.to_string())
+    let (meta, sig) = release::metadata_names(name);
+    fs::write(file.with_file_name(meta), manifest).map_err(|e| e.to_string())?;
+    fs::write(file.with_file_name(sig), signature).map_err(|e| e.to_string())
 }
 
 fn ask(prompt: &str) -> Result<String, String> {
@@ -162,9 +162,10 @@ mod tests {
         fs::write(&exe, "program").unwrap();
         let key = SigningKey::from_bytes(&[3; 32]);
         sign(&key, "1.2.3", &exe).unwrap();
-        let read = |e: &str| fs::read(dir.join(format!("pak-windows-x86_64.exe.{e}"))).unwrap();
-        let m = release::verify(&hex(key.verifying_key().as_bytes()), &read("manifest"),
-                                &read("manifest.sig"), "pak-windows-x86_64.exe").unwrap();
+        let (meta, sig) = release::metadata_names("pak-windows-x86_64.exe");
+        let read = |f: &str| fs::read(dir.join(f)).unwrap();
+        let m = release::verify(&hex(key.verifying_key().as_bytes()), &read(meta.as_str()),
+                                &read(sig.as_str()), "pak-windows-x86_64.exe").unwrap();
         assert_eq!(m.version, [1, 2, 3]);
         assert!(sign(&key, "1.2", &exe).is_err());
         fs::remove_dir_all(dir).unwrap();

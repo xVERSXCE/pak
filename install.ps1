@@ -149,7 +149,7 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
         throw "No release readable at github.com/$Repo (none published yet, or the repository is private): $($_.Exception.Message)"
     }
     $urls = @{}
-    foreach ($name in $asset, "$asset.manifest", "$asset.manifest.sig") {
+    foreach ($name in $asset, "$asset.release", "$asset.release.sig") {
         $found = $release.assets | Where-Object { $_.name -ceq $name } | Select-Object -First 1
         if (-not $found) { throw "The release has no $name - refusing to install." }
         $urls[$name] = $found.browser_download_url
@@ -178,8 +178,8 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
         Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $urls[$name] -OutFile $file
         return $file
     }
-    $manifest = Read-Asset "$asset.manifest" 1024
-    $sigText = [Text.Encoding]::ASCII.GetString((Read-Asset "$asset.manifest.sig" 1024)).Trim()
+    $manifest = Read-Asset "$asset.release" 1024
+    $sigText = [Text.Encoding]::ASCII.GetString((Read-Asset "$asset.release.sig" 1024)).Trim()
     $signature = ConvertFrom-Hex $sigText
     $valid = Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature
     if ($valid -isnot [bool] -or -not $valid) {

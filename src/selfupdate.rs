@@ -38,8 +38,8 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
         .and_then(|a| a["browser_download_url"].as_str())
         .ok_or_else(|| format!("the release has no {name} - refusing to install"));
     let asset = asset_name();
-    let (download, manifest_url, sig_url) = (url(&asset)?, url(&format!("{asset}.manifest"))?,
-                                             url(&format!("{asset}.manifest.sig"))?);
+    let (meta, sig) = release::metadata_names(&asset);
+    let (download, manifest_url, sig_url) = (url(&asset)?, url(&meta)?, url(&sig)?);
     let load = |u: &str| fetch(u).map_err(|e| format!("download failed: {e}"));
     let manifest = release::verify(key, &load(manifest_url)?, &load(sig_url)?, &asset)?;
     if Some(manifest.version) < parse_version(release::MINIMUM_VERSION) {
@@ -126,8 +126,8 @@ mod tests {
     fn pages(r: &Rel, extra_asset: &str) -> Vec<(String, Vec<u8>)> {
         let a = asset_name();
         let mut files = vec![(a.clone(), r.exe.to_vec()),
-                             (format!("{a}.manifest"), r.manifest.clone().into_bytes())];
-        if let Some(s) = &r.sig { files.push((format!("{a}.manifest.sig"), s.clone().into_bytes())); }
+                             (format!("{a}.release"), r.manifest.clone().into_bytes())];
+        if let Some(s) = &r.sig { files.push((format!("{a}.release.sig"), s.clone().into_bytes())); }
         if !extra_asset.is_empty() { files.push((extra_asset.into(), sha256_hex(r.exe).into_bytes())); }
         let list: Vec<String> = files.iter().map(|(n, _)|
             format!(r#"{{"name":"{n}","browser_download_url":"https://x/{n}"}}"#)).collect();
@@ -162,12 +162,12 @@ mod tests {
     }
     #[test] fn unsigned_releases_are_refused() {
         let mut r = good("2.0.0"); r.sig = None;
-        refused(r, "1.0.0", ".manifest.sig");
+        refused(r, "1.0.0", ".release.sig");
         // Only a plain checksum file, as older releases had: no fallback.
         let a = asset_name();
         let p = pages(&good("2.0.0"), &format!("{a}.sha256")).into_iter()
             .map(|(u, b)| if u == release_url("o/r") {
-                (u, String::from_utf8(b).unwrap().replace(".manifest", ".other").into_bytes())
+                (u, String::from_utf8(b).unwrap().replace(".release", ".other").into_bytes())
             } else { (u, b) }).collect();
         let (res, exe) = run(p, "1.0.0", &public(1), false);
         assert!(res.is_err() && exe == "old");

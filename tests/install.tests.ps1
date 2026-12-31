@@ -75,15 +75,15 @@ function Set-Release {
     [IO.File]::WriteAllText("$manifest.sig", $signature)
     if ($HugeManifest) { [IO.File]::AppendAllText($manifest, 'x' * 5000) }
     if ($HugeSignature) { [IO.File]::AppendAllText("$manifest.sig", 'x' * 5000) }
-    $files = @{ $asset = $Exe; "$asset.manifest" = $manifest; "$asset.manifest.sig" = "$manifest.sig" }
-    if ($NoSignature) { $files.Remove("$asset.manifest.sig") }
+    $files = @{ $asset = $Exe; "$asset.release" = $manifest; "$asset.release.sig" = "$manifest.sig" }
+    if ($NoSignature) { $files.Remove("$asset.release.sig") }
     if ($Sha256Only) {
         [IO.File]::WriteAllText("$manifest.sha", (Hash-File $Exe))
         $files = @{ $asset = $Exe; "$asset.sha256" = "$manifest.sha" }
     }
     $global:fakeFiles = @{ $nugetUri = $nupkg }; $global:fetched = @()
     $global:fakeAssets = @(foreach ($n in $files.Keys) {
-        $url = if ($n -like '*.manifest*') { ([Uri]$files[$n]).AbsoluteUri } else { "u/$n" }
+        $url = if ($n -like '*.release*') { ([Uri]$files[$n]).AbsoluteUri } else { "u/$n" }
         $global:fakeFiles[$url] = $files[$n]
         [pscustomobject]@{ name = $n; browser_download_url = $url }
     })
@@ -127,10 +127,10 @@ try {
     Set-Release $v100 '1.0.0'
     Refused (New-Script '' '0.2.2') 'No release key is pinned' 'while no key is pinned'
     Check ($global:fetched.Count -eq 0) 'and downloads nothing then'
-    Set-Release $v100 '1.0.0' -NoSignature;           Refused $ps 'no .*manifest\.sig' 'an unsigned release'
+    Set-Release $v100 '1.0.0' -NoSignature;           Refused $ps 'no .*release\.sig' 'an unsigned release'
     Set-Release $v100 '1.0.0' -Sha256Only;            Refused $ps 'has no' 'a release with only .sha256'
     Set-Release $v100 '1.0.0' -Seed 2;                Refused $ps 'Bad release signature' 'another key'
-    Set-Release $v100 '1.0.0' -HugeManifest;          Refused $ps 'manifest is larger than' 'an oversized manifest'
+    Set-Release $v100 '1.0.0' -HugeManifest;          Refused $ps 'release is larger than' 'an oversized release file'
     Set-Release $v100 '1.0.0' -HugeSignature;         Refused $ps 'sig is larger than' 'an oversized signature'
     Set-Release $v100 '1.0.0' -Tamper;                Refused $ps 'Bad release signature' 'a changed manifest'
     Set-Release $v100 '1.0.0' -Product 'other';       Refused $ps 'another product' 'a wrong product'
