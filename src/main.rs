@@ -5,33 +5,16 @@
 //! installed for pak to work.
 //! Installs verify SHA-256 when the manifest provides one and drop a shim
 //! into ~/.pak/shims — the single folder that goes on PATH once.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod cli;
-
-#[derive(Serialize, Deserialize, Default)]
-struct Config {
-    #[serde(default)] pins: BTreeMap<String, Option<String>>,
-    #[serde(default)] sources: Vec<String>,
-    #[serde(default)] installed: BTreeMap<String, Installed>,
-    #[serde(default)] self_repo: Option<String>,
-}
-#[derive(Serialize, Deserialize, Clone)]
-struct Installed {
-    version: String,
-    source: String,
-    dir: String,
-    /// Shim names created for this package (e.g. "rg" for ripgrep), so
-    /// uninstall removes exactly those instead of guessing from the
-    /// package name. Empty for installs recorded before this field.
-    #[serde(default)] bins: Vec<String>,
-}
+mod config;
+use config::{Config, Installed};
 
 fn home() -> PathBuf {
     std::env::var_os("PAK_HOME").map(PathBuf::from)
@@ -42,13 +25,12 @@ fn dirs_home() -> PathBuf {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 fn shims() -> PathBuf { home().join("shims") }
+/// Reads the config or ends the command: a damaged file is never replaced.
 fn load() -> Config {
-    fs::read_to_string(home().join("config.json"))
-        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    config::load(&home()).unwrap_or_else(|e| { eprintln!("pak: {e}"); std::process::exit(1) })
 }
 fn save(cfg: &Config) {
-    let _ = fs::create_dir_all(home());
-    let _ = fs::write(home().join("config.json"), serde_json::to_string_pretty(cfg).unwrap());
+    if let Err(e) = config::save(&home(), cfg) { eprintln!("pak: {e}"); std::process::exit(1) }
 }
 fn agent() -> ureq::Agent {
     // Respect HTTPS_PROXY/HTTP_PROXY (corporate networks, sandboxes).
@@ -194,7 +176,7 @@ fn cmd_doctor() -> i32 {
     println!("pak home: {}", home().display());
     let on_path = std::env::var("PATH").unwrap_or_default().contains(&shims().to_string_lossy().to_string());
     println!("shims:    {} ({})", shims().display(), if on_path { "on PATH" } else { "NOT on PATH — run: pak setup-path" });
-    println!("sources:  scoop-main, scoop-extras, winget-pkgs, npm, PyPI, crates.io + {} custom", cfg.sources.len());
+    println!("sources:  scoop-main, scoop-extras, winget-pkgs, npm, PyPI, crates.io (custom sources: not supported yet)");
     println!("installed: {}   pins: {}", cfg.installed.len(), cfg.pins.len());
     println!("no other package manager required.");
     0
@@ -498,7 +480,7 @@ fn cmd_update(only: Option<&str>, except: &[String], dry: bool) -> i32 {
     }
     rc
 }
-const USAGE: &str = "pak — one CLI over open package sources. No other manager required.\n\n  pak doctor | setup-path | version\n  pak search <pkg>\n  pak install <pkg> [--dry-run]\n  pak outdated\n  pak pin <pkg>[@version] | unpin <pkg> | pins\n  pak update [pkg] [--except <pkg>] [--dry-run]\n  pak update pak | self-update [--repo owner/repo] [--dry-run]\n  pak source add|remove|list [url]\n  pak uninstall <pkg>";
+const USAGE: &str = "pak — one CLI over open package sources. No other manager required.\n\n  pak doctor | setup-path | version\n  pak search <pkg>\n  pak install <pkg> [--dry-run]\n  pak outdated\n  pak pin <pkg>[@version] | unpin <pkg> | pins\n  pak update [pkg] [--except <pkg>] [--dry-run]\n  pak update pak | self-update [--repo owner/repo] [--dry-run]\n  pak source list | remove <url>   (custom sources: not supported yet)\n  pak uninstall <pkg>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -520,37 +502,24 @@ fn run(cmd: cli::Cmd) -> i32 {
         Cmd::Outdated => cmd_outdated(),
         Cmd::SelfUpdate { repo, dry } => cmd_self_update(repo.as_deref(), dry),
         Cmd::Update { only, except, dry } => cmd_update(only.as_deref(), &except, dry),
-        Cmd::Pin(pkg) => {
-            let mut cfg = load();
-            let (n, v) = pkg.split_once('@').map(|(n, v)| (n, Some(v.to_string())))
-                .unwrap_or((pkg.as_str(), None));
-            cfg.pins.insert(n.to_string(), v);
-            println!("pak: pinned {pkg}");
-            save(&cfg); 0
-        }
-        Cmd::Unpin(pkg) => {
-            let mut cfg = load();
-            cfg.pins.remove(&pkg);
-            println!("pak: unpinned {pkg}");
-            save(&cfg); 0
-        }
+        Cmd::Pin(spec) => report(config::pin(&home(), &spec)),
+        Cmd::Unpin(spec) => report(config::unpin(&home(), &spec)),
         Cmd::Pins => { println!("{}", serde_json::to_string_pretty(&load().pins).unwrap()); 0 }
-        Cmd::SourceAdd(url) => {
-            let mut cfg = load();
-            if !cfg.sources.contains(&url) { cfg.sources.push(url.clone()); save(&cfg); }
-            println!("pak: source added: {url}"); 0
-        }
-        Cmd::SourceRemove(url) => {
-            let mut cfg = load();
-            cfg.sources.retain(|s| s != &url); save(&cfg);
-            println!("pak: source removed: {url}"); 0
-        }
+        Cmd::SourceAdd(url) => report(config::source_add(&url)),
+        Cmd::SourceRemove(url) => report(config::source_remove(&home(), &url)),
         Cmd::SourceList => {
             let cfg = load();
             println!("{}", if cfg.sources.is_empty() { "pak: no custom sources".into() }
-                           else { cfg.sources.join("\n") }); 0
+                           else { format!("(not used yet)\n{}", cfg.sources.join("\n")) }); 0
         }
         Cmd::Uninstall(pkg) => cmd_uninstall(&pkg),
+    }
+}
+
+fn report(r: Result<String, String>) -> i32 {
+    match r {
+        Ok(m) => { println!("pak: {m}"); 0 }
+        Err(e) => { eprintln!("pak: {e}"); 1 }
     }
 }
 
@@ -620,10 +589,5 @@ mod tests {
     #[test] fn url_encoding_keeps_package_ids() {
         assert_eq!(url_encode("namazso.PawnIO"), "namazso.PawnIO");
         assert_eq!(url_encode("a b+c"), "a%20b%2Bc");
-    }
-    #[test] fn old_config_without_bins_still_loads() {
-        let inst: Installed = serde_json::from_str(
-            r#"{"version":"1.0","source":"scoop-main","dir":"C:\\x"}"#).unwrap();
-        assert!(inst.bins.is_empty());
     }
 }
