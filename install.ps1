@@ -11,10 +11,10 @@ param(
     [switch]$Local,
     [switch]$Uninstall,
     [string]$Repo = 'xVERSXCE/pak',
-    [string]$InstallDir = (Join-Path $env:USERPROFILE '.pak\bin'),
-    # HKCU key holding the user PATH. Only the tests change this.
-    [string]$RegKey = 'Environment'
+    [string]$InstallDir = (Join-Path $env:USERPROFILE '.pak\bin')
 )
+# HKCU key holding the user PATH. Not a parameter: only the tests change this line.
+$RegKey = 'Environment'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $asset = 'pak-windows-x86_64.exe'   # the name "pak self-update" looks for too
@@ -75,6 +75,8 @@ function Compare-Version([string]$One, [string]$Two) {
 }
 
 function Get-InstalledVersion([string]$Exe) {
+    # 5.1 turns anything on stderr into a terminating error under 'Stop'.
+    $ErrorActionPreference = 'Continue'
     $said = try { [string](& $Exe version 2>$null) } catch { '' }
     if ($said -cnotmatch "\Apak ($number\.$number\.$number)\z") {
         throw "Cannot tell which version $Exe is, so a downgrade cannot be ruled out. Run -Uninstall first."
@@ -150,15 +152,34 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
         if (-not $found) { throw "The release has no $name - refusing to install." }
         $urls[$name] = $found.browser_download_url
     }
+    # For the two files read before anything is verified: never take more than $limit bytes.
+    function Read-Asset([string]$name, [int]$limit) {
+        $request = [Net.WebRequest]::Create([string]$urls[$name])
+        if ($request -is [Net.HttpWebRequest]) { $request.UserAgent = $headers['User-Agent'] }
+        $response = $request.GetResponse()
+        try {
+            $stream = $response.GetResponseStream()
+            $buffer = New-Object byte[] ($limit + 1)
+            $length = 0
+            do {
+                $read = $stream.Read($buffer, $length, $buffer.Length - $length)
+                $length += $read
+            } while ($read -gt 0 -and $length -lt $buffer.Length)
+        } finally { $response.Close() }
+        if ($length -gt $limit) { throw "$name is larger than $limit bytes - refusing to install." }
+        $bytes = New-Object byte[] $length
+        [Array]::Copy($buffer, $bytes, $length)
+        , $bytes
+    }
     function Save-Asset([string]$name) {
         $file = Join-Path $WorkDir $name
         Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $urls[$name] -OutFile $file
         return $file
     }
-    $manifest = [IO.File]::ReadAllBytes((Save-Asset "$asset.manifest"))
-    $sigText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Save-Asset "$asset.manifest.sig"))).Trim()
+    $manifest = Read-Asset "$asset.manifest" 1024
+    $sigText = [Text.Encoding]::ASCII.GetString((Read-Asset "$asset.manifest.sig" 1024)).Trim()
     $signature = ConvertFrom-Hex $sigText
-    if (-not ($manifest.Length -le 1024 -and (Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature))) {
+    if (-not (Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature)) {
         throw 'Bad release signature - refusing to install.'
     }
     $text = [Text.Encoding]::ASCII.GetString($manifest)
@@ -176,6 +197,7 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
     }
     $file = Save-Asset $asset
     if ((Get-Sha256 $file) -cne $hash) { throw 'SHA-256 mismatch - refusing to install.' }
+    $script:verifiedHash = $hash
     Write-Host "pak: v$version downloaded, signature and SHA-256 verified"
     return $file
 }
@@ -212,7 +234,13 @@ if ($Uninstall) {
     # Keep the PATH entry while other files still live in that folder.
     if (-not (Test-Path -LiteralPath $InstallDir)) { [void](Set-UserPathEntry $InstallDir $false) }
     else { Write-Host "pak: $InstallDir has other files, so it stays on PATH" }
-    Write-Host 'pak: removed. Packages installed with pak stay in %USERPROFILE%\.pak'
+    # "pak setup-path" added the shims folder. It stays while package commands are in it.
+    $pakHome = if ($env:PAK_HOME) { $env:PAK_HOME } else { Join-Path $env:USERPROFILE '.pak' }
+    $shims = Join-Path $pakHome 'shims'
+    if (-not (Test-Path -LiteralPath $shims) -or -not (Get-ChildItem -LiteralPath $shims -Force)) {
+        [void](Set-UserPathEntry $shims $false)
+    } else { Write-Host "pak: package commands remain in $shims, so it stays on PATH" }
+    Write-Host "pak: removed. Packages installed with pak stay in $pakHome"
     return
 }
 
@@ -224,20 +252,29 @@ try {
         Save-ReleaseExe $work $current
     }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    if ((Test-Path -LiteralPath $installed) -and (Get-Sha256 $installed) -eq (Get-Sha256 $source)) {
+    # For a release this is the signed hash, so a file changed after the check is caught.
+    $expected = if ($Local) { Get-Sha256 $source } else { $verifiedHash }
+    if ((Test-Path -LiteralPath $installed) -and (Get-Sha256 $installed) -eq $expected) {
         Write-Host "pak: $installed is already this build"
     } else {
         # A running exe cannot be overwritten, but it can be renamed.
         $new = Join-Path $InstallDir 'pak.new'
-        Copy-Item -LiteralPath $source -Destination $new -Force
         $had = Test-Path -LiteralPath $installed
-        if ($had) { Move-Item -LiteralPath $installed -Destination $aside -Force }
-        try { Move-Item -LiteralPath $new -Destination $installed }
-        catch {
-            if ($had) { Move-Item -LiteralPath $aside -Destination $installed }
-            throw
-        }
+        try {
+            Copy-Item -LiteralPath $source -Destination $new -Force
+            if ((Get-Sha256 $new) -cne $expected) { throw "$new does not match the verified file - refusing to install." }
+            if ($had) { Move-Item -LiteralPath $installed -Destination $aside -Force }
+            try { Move-Item -LiteralPath $new -Destination $installed }
+            catch {
+                if ($had) {
+                    try { Move-Item -LiteralPath $aside -Destination $installed }
+                    catch { Write-Host "pak: the old pak.exe is at $aside - rename it back by hand." }
+                }
+                throw
+            }
+        } finally { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
         Write-Host "pak: installed $installed"
+        if ($had) { Write-Host "pak: the previous version is kept at $aside until the next update" }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

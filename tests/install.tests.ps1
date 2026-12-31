@@ -39,7 +39,7 @@ function Sign([int]$seed, [string]$file) { (& $signer $seed $file) -split ' ' }
 # Stand-in pak.exe builds that answer "version".
 function New-Stub([string]$version) {
     $src = Join-Path $root "stub$version.rs"
-    [IO.File]::WriteAllText($src, "fn main() { println!(`"pak $version`"); }")
+    [IO.File]::WriteAllText($src, "fn main() { eprintln!(`"a warning`"); println!(`"pak $version`"); }")
     $out = Join-Path $root "stub$version.exe"
     $ErrorActionPreference = 'Continue'
     & rustc --crate-name stub -o $out $src
@@ -67,12 +67,14 @@ function global:Invoke-WebRequest {
 }
 function Set-Release {
     param([string]$Exe, [string]$Version, [int]$Seed = 1, [string]$Product = 'pak', [string]$Named = $asset,
-          [string]$Hash = (Hash-File $Exe), [switch]$NoSignature, [switch]$Tamper, [switch]$Sha256Only)
+          [string]$Hash = (Hash-File $Exe), [switch]$NoSignature, [switch]$Tamper, [switch]$Sha256Only, [switch]$HugeManifest, [switch]$HugeSignature)
     $manifest = Join-Path $root 'manifest'
     [IO.File]::WriteAllText($manifest, "product=$Product`nversion=$Version`nasset=$Named`nsha256=$Hash`n")
     $signature = (Sign $Seed $manifest)[1]
     if ($Tamper) { [IO.File]::AppendAllText($manifest, ' ') }
     [IO.File]::WriteAllText("$manifest.sig", $signature)
+    if ($HugeManifest) { [IO.File]::AppendAllText($manifest, 'x' * 5000) }
+    if ($HugeSignature) { [IO.File]::AppendAllText("$manifest.sig", 'x' * 5000) }
     $files = @{ $asset = $Exe; "$asset.manifest" = $manifest; "$asset.manifest.sig" = "$manifest.sig" }
     if ($NoSignature) { $files.Remove("$asset.manifest.sig") }
     if ($Sha256Only) {
@@ -81,8 +83,9 @@ function Set-Release {
     }
     $global:fakeFiles = @{ $nugetUri = $nupkg }; $global:fetched = @()
     $global:fakeAssets = @(foreach ($n in $files.Keys) {
-        $global:fakeFiles["u/$n"] = $files[$n]
-        [pscustomobject]@{ name = $n; browser_download_url = "u/$n" }
+        $url = if ($n -like '*.manifest*') { ([Uri]$files[$n]).AbsoluteUri } else { "u/$n" }
+        $global:fakeFiles[$url] = $files[$n]
+        [pscustomobject]@{ name = $n; browser_download_url = $url }
     })
 }
 # The installer has no switch to change the key; tests edit a copy of it.
@@ -90,13 +93,16 @@ function New-Script([string]$publicKey, [string]$minimum) {
     $text = [IO.File]::ReadAllText($original)
     $text = $text -replace "(?m)^\`$releaseKey = '[0-9a-f]*'", "`$releaseKey = '$publicKey'"
     $text = $text -replace "(?m)^\`$minimumVersion = '[0-9.]+'", "`$minimumVersion = '$minimum'"
+    $text = $text -replace "(?m)^\`$RegKey = 'Environment'", "`$RegKey = '$key'"
+    # Without this the copy would edit the real user PATH.
+    if ($text -notmatch [regex]::Escape("`$RegKey = '$key'")) { throw 'cannot redirect the registry key' }
     $copy = Join-Path $root "install-$([Guid]::NewGuid().ToString('N')).ps1"
     [IO.File]::WriteAllText($copy, $text)
     return $copy
 }
 function Run-Install($script, [hashtable]$more = @{}) {
     $script:why = ''
-    try { & $script -InstallDir $bin -RegKey $key @more *> $null; $true }
+    try { & $script -InstallDir $bin @more *> $null; $true }
     catch { $script:why = $_.Exception.Message; $false }
 }
 function Refused($script, [string]$reason, [string]$what) {
@@ -108,6 +114,9 @@ function Refused($script, [string]$reason, [string]$what) {
     if ($ran -or $script:why -notmatch $reason) { Write-Host "     said: $($script:why)" }
 }
 
+$pakHome = $env:PAK_HOME
+$env:PAK_HOME = Join-Path $root 'home'
+$shims = Join-Path $env:PAK_HOME 'shims'
 try {
     $expand = [Microsoft.Win32.RegistryValueKind]::ExpandString
     Write-PathValue '%USERPROFILE%\bin;C:\x;' $expand
@@ -121,6 +130,8 @@ try {
     Set-Release $v100 '1.0.0' -NoSignature;           Refused $ps 'no .*manifest\.sig' 'an unsigned release'
     Set-Release $v100 '1.0.0' -Sha256Only;            Refused $ps 'has no' 'a release with only .sha256'
     Set-Release $v100 '1.0.0' -Seed 2;                Refused $ps 'Bad release signature' 'another key'
+    Set-Release $v100 '1.0.0' -HugeManifest;          Refused $ps 'manifest is larger than' 'an oversized manifest'
+    Set-Release $v100 '1.0.0' -HugeSignature;         Refused $ps 'sig is larger than' 'an oversized signature'
     Set-Release $v100 '1.0.0' -Tamper;                Refused $ps 'Bad release signature' 'a changed manifest'
     Set-Release $v100 '1.0.0' -Product 'other';       Refused $ps 'another product' 'a wrong product'
     Set-Release $v100 '1.0.0' -Named 'pak-linux';     Refused $ps 'not for' 'a wrong asset'
@@ -137,8 +148,21 @@ try {
     $global:fakeFiles.Remove($nugetUri)
     Refused $ps 'Cannot download BouncyCastle' 'to verify without BouncyCastle'
     $global:fakeFiles[$nugetUri] = $nupkg
-    # A DLL lying next to the script must not be picked up.
-    [IO.File]::WriteAllText("$root\BouncyCastle.Cryptography.dll", 'planted')
+    Check (-not (Get-Command $original).Parameters.ContainsKey('RegKey')) 'the registry key is not a parameter'
+    # A DLL lying next to the script that approves every signature must not be picked up.
+    $planted = "$root\BouncyCastle.Cryptography.dll"
+    Add-Type -OutputAssembly $planted -TypeDefinition @"
+namespace Org.BouncyCastle.Math.EC.Rfc8032 { public static class Ed25519 {
+    public static bool ValidatePublicKeyFull(byte[] k, int o) { return true; }
+    public static bool Verify(byte[] s, int so, byte[] k, int ko, byte[] m, int mo, int ml) { return true; } } }
+"@
+    Set-Release $v100 '1.0.0' -Seed 2
+    Push-Location $root
+    Refused $ps 'Bad release signature' 'another key although an approve-all DLL is planted'
+    Pop-Location
+    $loaded = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'BouncyCastle.Cryptography' })
+    Check ($loaded.Count -gt 0 -and -not @($loaded | Where-Object { $_.Location })) 'BouncyCastle was only ever loaded from memory'
+    Set-Release $v100 '1.0.0'
 
     Check (Run-Install $ps) "installs a signed release $why"
     Check ((Hash-File "$bin\pak.exe") -eq (Hash-File $v100)) 'exe in place'
@@ -149,18 +173,50 @@ try {
     Set-Release $v200 '2.0.0'
     Check (Run-Install $ps) "upgrade $why"
     Check ((Hash-File "$bin\pak.exe") -eq (Hash-File $v200)) 'new exe in place'
+    # Failures during the swap: the old exe stays and no pak.new is left behind.
+    Set-Release $v100 '3.0.0'
+    function global:Copy-Item {
+        Microsoft.PowerShell.Management\Copy-Item @args
+        if (Test-Path -LiteralPath "$bin\pak.new") { [IO.File]::AppendAllText("$bin\pak.new", 'x') }
+    }
+    Refused $ps 'does not match the verified file' 'a copy that changed on the way'
+    Remove-Item function:Copy-Item
+    Check (-not (Test-Path "$bin\pak.new")) 'no pak.new after a bad copy'
+    function global:Move-Item {
+        if ("$args" -like '*pak.new*') { throw 'injected move failure' }
+        Microsoft.PowerShell.Management\Move-Item @args
+    }
+    Refused $ps 'injected move failure' 'to go on when the new exe cannot be moved in'
+    Remove-Item function:Move-Item
+    Check ((Test-Path "$bin\pak.exe") -and -not (Test-Path "$bin\pak.new")) 'old exe rolled back, no pak.new'
+    $lock = [IO.File]::Open("$bin\pak.exe", 'Open', 'Read', 'Read')
+    try { Refused $ps '.' 'to go on when the old exe cannot be moved aside' } finally { $lock.Dispose() }
+    Check (-not (Test-Path "$bin\pak.new")) 'no pak.new after a locked exe'
+
     [IO.File]::WriteAllText("$bin\pak.exe", 'broken')
     Refused $ps 'Cannot tell which version' 'when the installed version is unknown'
 
+    # Other files in the install folder, and a package command still in shims.
+    [IO.File]::WriteAllText("$bin\keep.txt", 'x')
+    New-Item -ItemType Directory -Force -Path $shims | Out-Null
+    [IO.File]::WriteAllText("$shims\tool.cmd", 'x')
+    Write-PathValue "%USERPROFILE%\bin;C:\x;$bin;$shims" $expand
+    Check (Run-Install $ps @{ Uninstall = $true }) "uninstall with other files $why"
+    Check ((Test-Path "$bin\keep.txt") -and -not (Test-Path "$bin\pak.exe")) 'only pak was removed from the folder'
+    Check ((Read-Path) -eq "ExpandString|%USERPROFILE%\bin;C:\x;$bin;$shims") 'both PATH entries stay while still in use'
+    Remove-Item -LiteralPath "$bin\keep.txt", "$shims\tool.cmd"
+
     Check (Run-Install $ps @{ Uninstall = $true }) 'uninstall'
     Check (-not (Test-Path $bin)) 'folder removed'
-    Check ((Read-Path) -eq 'ExpandString|%USERPROFILE%\bin;C:\x') 'only own PATH entry removed'
+    Check ((Read-Path) -eq 'ExpandString|%USERPROFILE%\bin;C:\x') 'bin and empty shims entries removed, others kept'
     Check (Run-Install $ps @{ Uninstall = $true }) 'uninstall twice is fine'
 
     Write-PathValue 'C:\x' ([Microsoft.Win32.RegistryValueKind]::String)
     Check (Run-Install $ps) 'install with a REG_SZ PATH'
     Check ((Read-Path) -eq "String|C:\x;$bin") 'REG_SZ stays REG_SZ'
 } finally {
+    $env:PAK_HOME = $pakHome
+    Remove-Item function:Copy-Item, function:Move-Item -ErrorAction SilentlyContinue
     [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($key, $false)
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item function:Invoke-RestMethod, function:Invoke-WebRequest

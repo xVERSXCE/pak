@@ -110,7 +110,7 @@ pub fn uninstall(home: &Path, pkg: &str) -> Result<String, String> {
     };
     // A stored folder outside apps/ is never used to decide which shims go.
     let apps = norm(&home.join("apps")) + std::path::MAIN_SEPARATOR_STR;
-    if norm(&dir).starts_with(&apps) || (!valid_name(pkg) && dir.starts_with(home)) {
+    if norm(&dir).starts_with(&apps) {
         if let Ok(rd) = fs::read_dir(shims(home)) {
             for e in rd.flatten() {
                 if !points_into(&e.path(), &dir) { continue; }
@@ -217,6 +217,19 @@ pub mod tests {
             .arg(dir.join("link")).arg(&outside).output().unwrap().status.success());
         uninstall(&h.0, "gron").unwrap();
         assert!(outside.join("keep").exists());
+    }
+    #[test] fn legacy_entry_with_a_broad_dir_keeps_other_shims() {
+        for broad in ["", "apps"] {
+            let h = TempHome::new();
+            seed(&h.0, "other", "1", &["other"]);
+            let mut cfg = config::load(&h.0).unwrap();
+            let dir = if broad.is_empty() { h.0.clone() } else { h.0.join(broad) };
+            cfg.installed.insert("../x".into(), Installed { version: "1".into(),
+                source: "t".into(), dir: dir.to_string_lossy().into(), bins: vec![] });
+            config::save(&h.0, &cfg).unwrap();
+            uninstall(&h.0, "../x").unwrap();
+            assert!(shim_path(&h.0, "other").exists(), "dir = home/{broad}");
+        }
     }
     #[test] fn uninstall_keeps_shims_of_other_packages() {
         let h = TempHome::new();

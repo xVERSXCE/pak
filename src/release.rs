@@ -12,6 +12,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 pub const RELEASE_KEY: &str = "";
 pub const NOT_PINNED: &str = "no release key is pinned in this build yet, so no release \
                               can be verified. Nothing installed.";
+/// Releases older than this are refused whatever is installed. Raise it, and
+/// $minimumVersion in install.ps1, with every security fix.
+pub const MINIMUM_VERSION: &str = "0.2.1";
 const MAX_MANIFEST: usize = 1024;
 
 pub fn hex_decode<const N: usize>(s: &[u8]) -> Option<[u8; N]> {

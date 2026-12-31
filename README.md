@@ -23,8 +23,9 @@ driving twelve other managers.
 - **Self-updating.** `pak update pak` pulls the latest GitHub release,
   and swaps the binary in place only if the release is newer and signed with
   the pinned key (see Releasing).
-- **Verified downloads.** When a manifest provides a SHA-256 hash, pak
-  checks the artifact before installing and refuses on mismatch.
+- **Verified downloads.** pak checks each package download against the SHA-256
+  in its manifest and refuses on mismatch. A manifest without a hash is
+  installed with a warning, because there is nothing to check it against.
 
 ## Install (Windows, no admin)
 
@@ -48,9 +49,10 @@ downloading is disabled**; use `-Local`. `-Local` installs your own build and
 checks no signature. Downloading also needs a public repository with a release.
 
 **Uninstall:** `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall`
-removes pak and its PATH entry. Installed packages stay; to remove those too,
-`pak uninstall` them first, then delete `%USERPROFILE%\.pak` and the
-`.pak\shims` PATH entry.
+removes pak and its PATH entries. A folder that still holds other files (or, for
+the shim folder, package commands) stays on PATH. Installed packages stay; to
+remove those too, `pak uninstall` them before removing pak, then delete
+`%USERPROFILE%\.pak`.
 
 ## Releasing
 
@@ -64,7 +66,10 @@ cargo run --release --manifest-path tools\pak-sign\Cargo.toml -- keygen
 Put the printed public key into `RELEASE_KEY` in `src/release.rs` and
 `$releaseKey` in `install.ps1`, and commit. For each release:
 
-1. Raise `version` in `Cargo.toml` (`X.Y.Z`); optionally raise `$minimumVersion`.
+1. Raise `version` in `Cargo.toml` (`X.Y.Z`). If the release fixes a security
+   problem, also raise the minimum version to it, in both places:
+   `MINIMUM_VERSION` in `src/release.rs` and `$minimumVersion` in `install.ps1`.
+   Older releases are then refused, and `cargo test` fails if the two differ.
 2. Run `cargo test`, then `scripts\make-release.ps1` (asks for the passphrase).
 3. Tag `v<version>` and attach the three files from `dist\`: the `.exe`, its
    `.manifest` and its `.manifest.sig`.

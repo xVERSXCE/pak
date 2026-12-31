@@ -31,10 +31,6 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
     if !repo.split_once('/').is_some_and(|(o, r)| valid_name(o) && valid_name(r)) {
         return Err(format!("'{repo}' is not an owner/repo name"));
     }
-    if repo_arg.is_some() && !dry {
-        cfg.self_repo = Some(repo.clone());
-        config::save(home, &cfg)?;
-    }
     println!("pak: checking {repo} (current v{current})");
     let rel = net::json(fetch, &release_url(&repo)).map_err(|e| format!("{repo}: {e}"))?;
     let assets = rel["assets"].as_array().cloned().unwrap_or_default();
@@ -46,6 +42,15 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
                                              url(&format!("{asset}.manifest.sig"))?);
     let load = |u: &str| fetch(u).map_err(|e| format!("download failed: {e}"));
     let manifest = release::verify(key, &load(manifest_url)?, &load(sig_url)?, &asset)?;
+    // Only a repository that served a release signed with the pinned key is remembered.
+    if repo_arg.is_some() && !dry {
+        cfg.self_repo = Some(repo.clone());
+        config::save(home, &cfg)?;
+    }
+    if Some(manifest.version) < parse_version(release::MINIMUM_VERSION) {
+        return Err(format!("the release is v{}, older than the minimum v{} - refusing to install",
+                           manifest.version_text, release::MINIMUM_VERSION));
+    }
     let installed = parse_version(current)
         .ok_or_else(|| format!("cannot compare with version '{current}'"))?;
     let new = &manifest.version_text;
@@ -66,24 +71,32 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
         return Err("SHA-256 mismatch - refusing to install".into());
     }
     let staging = exe.with_extension("new");
-    fs::write(&staging, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)); }
-    // Windows cannot overwrite a running exe: move old aside, move new in.
     let old = exe.with_extension("old");
-    let _ = fs::remove_file(&old);
-    fs::rename(exe, &old).map_err(|e| format!("could not replace binary: {e}"))?;
-    if let Err(e) = fs::rename(&staging, exe) {
-        if fs::rename(&old, exe).is_err() {
+    if let Err(e) = swap_in(&bytes, &staging, exe, &old) {
+        let _ = fs::remove_file(&staging);
+        return Err(e);
+    }
+    println!("pak: updated to v{new}. The old binary is kept at {} until the next update.",
+             old.display());
+    Ok(())
+}
+
+/// Windows cannot overwrite a running exe: move the old one aside, move the new one in.
+fn swap_in(bytes: &[u8], staging: &Path, exe: &Path, old: &Path) -> Result<(), String> {
+    fs::write(staging, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(staging, fs::Permissions::from_mode(0o755)); }
+    let _ = fs::remove_file(old);
+    fs::rename(exe, old).map_err(|e| format!("could not replace binary: {e}"))?;
+    if let Err(e) = fs::rename(staging, exe) {
+        if fs::rename(old, exe).is_err() {
             return Err(format!("could not replace binary: {e}. The old one is at {} - rename \
                                 it back by hand.", old.display()));
         }
         return Err(format!("could not replace binary: {e}"));
     }
-    println!("pak: updated to v{new}. Old binary kept at {} until next run.", old.display());
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,11 +206,38 @@ mod tests {
         let (r, exe) = run(pages(&good("2.0.0"), ""), "1.0.0", &public(1), true);
         assert!(r.is_ok() && exe == "old");
     }
-    #[test] fn installer_pins_the_same_key_and_no_newer_minimum() {
+    #[test] fn installer_pins_the_same_key_and_minimum() {
         let script = include_str!("../install.ps1");
         assert!(script.contains(&format!("\n$releaseKey = '{}'", release::RELEASE_KEY)));
         let min = script.split("\n$minimumVersion = '").nth(1).unwrap().split('\'').next().unwrap();
+        assert_eq!(min, release::MINIMUM_VERSION);
         assert!(parse_version(min).unwrap() <= parse_version(env!("CARGO_PKG_VERSION")).unwrap());
+    }
+    #[test] fn releases_below_the_floor_are_refused() {
+        refused(good("0.2.0"), "0.1.0", "older than the minimum");
+    }
+    #[test] fn a_failed_swap_leaves_no_staging_file() {
+        let h = TempHome::new();
+        let exe = h.0.join("pak.exe");
+        fs::write(&exe, "old").unwrap();
+        // A folder in the way of pak.old makes the first rename fail.
+        fs::create_dir_all(h.0.join("pak.old/in-the-way")).unwrap();
+        let r = self_update(&h.0, &fake(pages(&good("2.0.0"), "")), Some("o/r"), false,
+                            "1.0.0", &exe, &public(1));
+        assert!(r.unwrap_err().contains("could not replace binary"));
+        assert!(!exe.with_extension("new").exists());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+    }
+    #[test] fn repo_is_saved_only_after_verification() {
+        for (key, saved) in [(public(2), false), (public(1), true)] {
+            let h = TempHome::new();
+            let exe = h.0.join("pak.exe");
+            fs::write(&exe, "old").unwrap();
+            let r = self_update(&h.0, &fake(pages(&good("2.0.0"), "")), Some("o/r"), false,
+                                "1.0.0", &exe, &key);
+            assert_eq!(r.is_ok(), saved);
+            assert_eq!(config::load(&h.0).unwrap().self_repo.is_some(), saved);
+        }
     }
     /// The same file is run against the PowerShell verifier.
     #[test] fn ed25519_vectors() {
