@@ -21,8 +21,18 @@ mod userpath;
 use config::Config;
 
 fn home() -> PathBuf {
-    std::env::var_os("PAK_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| dirs_home().join(".pak"))
+    home_override(std::env::var_os("PAK_HOME")).unwrap_or_else(|| dirs_home().join(".pak"))
+}
+/// An empty PAK_HOME counts as unset, as in install.ps1; it would mean "here".
+fn home_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+#[cfg(test)]
+mod home_tests {
+    #[test] fn an_empty_pak_home_counts_as_unset() {
+        assert_eq!(super::home_override(Some("".into())), None);
+        assert_eq!(super::home_override(Some("x".into())), Some("x".into()));
+    }
 }
 fn dirs_home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))

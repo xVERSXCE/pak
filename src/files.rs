@@ -1,7 +1,7 @@
 //! Everything that creates or deletes files under PAK_HOME.
 use crate::config;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Package names, versions and shim names become path components, so only
 /// plain names are allowed: no separators, no "..", no leading dot.
@@ -110,7 +110,7 @@ pub fn uninstall(home: &Path, pkg: &str) -> Result<String, String> {
     };
     // A stored folder outside apps/ is never used to decide which shims go.
     let apps = norm(&home.join("apps")) + std::path::MAIN_SEPARATOR_STR;
-    if norm(&dir).starts_with(&apps) {
+    if norm(&dir).starts_with(&apps) && !dir.components().any(|c| c == Component::ParentDir) {
         if let Ok(rd) = fs::read_dir(shims(home)) {
             for e in rd.flatten() {
                 if !points_into(&e.path(), &dir) { continue; }
@@ -230,6 +230,17 @@ pub mod tests {
             uninstall(&h.0, "../x").unwrap();
             assert!(shim_path(&h.0, "other").exists(), "dir = home/{broad}");
         }
+    }
+    #[test] fn a_stored_dir_with_parent_parts_removes_no_shims() {
+        let h = TempHome::new();
+        let dir = h.0.join("apps").join("..").join("x");
+        make_shim(&h.0, "theirs", &dir.join("t.exe")).unwrap();
+        let mut cfg = config::load(&h.0).unwrap();
+        cfg.installed.insert("../x".into(), Installed { version: "1".into(),
+            source: "t".into(), dir: dir.to_string_lossy().into(), bins: vec![] });
+        config::save(&h.0, &cfg).unwrap();
+        uninstall(&h.0, "../x").unwrap();
+        assert!(shim_path(&h.0, "theirs").exists());
     }
     #[test] fn uninstall_keeps_shims_of_other_packages() {
         let h = TempHome::new();

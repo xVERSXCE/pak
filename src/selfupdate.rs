@@ -42,14 +42,14 @@ pub fn self_update(home: &Path, fetch: Fetch, repo_arg: Option<&str>, dry: bool,
                                              url(&format!("{asset}.manifest.sig"))?);
     let load = |u: &str| fetch(u).map_err(|e| format!("download failed: {e}"));
     let manifest = release::verify(key, &load(manifest_url)?, &load(sig_url)?, &asset)?;
+    if Some(manifest.version) < parse_version(release::MINIMUM_VERSION) {
+        return Err(format!("the release is v{}, older than the minimum v{} - refusing to install",
+                           manifest.version_text, release::MINIMUM_VERSION));
+    }
     // Only a repository that served a release signed with the pinned key is remembered.
     if repo_arg.is_some() && !dry {
         cfg.self_repo = Some(repo.clone());
         config::save(home, &cfg)?;
-    }
-    if Some(manifest.version) < parse_version(release::MINIMUM_VERSION) {
-        return Err(format!("the release is v{}, older than the minimum v{} - refusing to install",
-                           manifest.version_text, release::MINIMUM_VERSION));
     }
     let installed = parse_version(current)
         .ok_or_else(|| format!("cannot compare with version '{current}'"))?;
@@ -215,6 +215,12 @@ mod tests {
     }
     #[test] fn releases_below_the_floor_are_refused() {
         refused(good("0.2.0"), "0.1.0", "older than the minimum");
+        // Such a repository is not remembered either.
+        let h = TempHome::new();
+        let r = self_update(&h.0, &fake(pages(&good("0.2.0"), "")), Some("o/r"), false,
+                            "0.1.0", &h.0.join("pak.exe"), &public(1));
+        assert!(r.is_err());
+        assert!(config::load(&h.0).unwrap().self_repo.is_none());
     }
     #[test] fn a_failed_swap_leaves_no_staging_file() {
         let h = TempHome::new();
