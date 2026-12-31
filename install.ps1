@@ -82,16 +82,61 @@ function Get-InstalledVersion([string]$Exe) {
     return $Matches[1]
 }
 
+# The one way this script checks a signature; nothing else knows how it is done.
+# It uses BouncyCastle.Cryptography from nuget.org: a pinned version, hashed
+# before unpacking, and only the DLL for this runtime, loaded from those bytes, so
+# no BouncyCastle.dll on disk is ever picked up.
+# Returns $true or $false; if the library cannot be had, it throws.
+function Test-Ed25519($PublicKey, $Message, $Signature) {
+    if ($PublicKey -isnot [byte[]] -or $Message -isnot [byte[]] -or $Signature -isnot [byte[]]) { return $false }
+    if ($PublicKey.Length -ne 32 -or $Signature.Length -ne 64) { return $false }
+
+    if (-not $script:ed25519) {
+        $version = '2.7.0'
+        $uri = "https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/$version/bouncycastle.cryptography.$version.nupkg"
+        $sha256 = 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241'
+        $sha512 = '2f2b3e749b61a43f2ab8e35a024455f647bc0e0113d02c015bdd4d7898cc547646bd144d3bc0e475179815f08138272f329cc9782dc3b8bae946e9ed627abd23'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072  # TLS 1.2
+        $file = [IO.Path]::GetTempFileName()
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $file
+            $package = [IO.File]::ReadAllBytes($file)
+        } catch {
+            throw "Cannot download BouncyCastle $version from nuget.org, so no release can be verified: $($_.Exception.Message)"
+        } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        foreach ($pin in @(@([Security.Cryptography.SHA256]::Create(), $sha256), @([Security.Cryptography.SHA512]::Create(), $sha512))) {
+            if ([BitConverter]::ToString($pin[0].ComputeHash($package)).Replace('-', '').ToLower() -cne $pin[1]) {
+                throw 'The BouncyCastle package does not match the pinned hash - refusing to use it.'
+            }
+        }
+        Add-Type -AssemblyName System.IO.Compression
+        $target = if ($PSVersionTable.PSEdition -eq 'Core') { 'net6.0' } else { 'net461' }
+        $zip = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, $package)))
+        try {
+            $dll = New-Object IO.MemoryStream
+            $entry = $zip.GetEntry("lib/$target/BouncyCastle.Cryptography.dll").Open()
+            try { $entry.CopyTo($dll) } finally { $entry.Dispose() }
+        } finally { $zip.Dispose() }
+        $script:ed25519 = [Reflection.Assembly]::Load($dll.ToArray()).GetType('Org.BouncyCastle.Math.EC.Rfc8032.Ed25519', $true)
+    }
+
+    try {
+        # BouncyCastle alone checks the cofactored equation and lets points with a
+        # small-order part through, which "verify_strict" in pak.exe refuses.
+        # With A and R (the first half of the signature) in the prime-order group
+        # that difference is gone. No honest signer produces anything else.
+        $valid = $script:ed25519::ValidatePublicKeyFull($PublicKey, 0) -and
+            $script:ed25519::ValidatePublicKeyFull($Signature, 0) -and
+            $script:ed25519::Verify($Signature, 0, $PublicKey, 0, $Message, 0, $Message.Length)
+        return ($valid -is [bool] -and $valid)
+    } catch { return $false }
+}
+
 # Everything is verified here, before anything in the install folder changes.
 function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
     if (-not $releaseKey) {
         throw 'No release key is pinned in this script yet, so no release can be verified. Nothing installed. (Your own build: -Local.)'
     }
-    $verifier = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'ed25519-verify.ps1' } else { '' }
-    if (-not $verifier -or -not (Test-Path -LiteralPath $verifier)) {
-        throw 'ed25519-verify.ps1 is missing next to install.ps1, so no release can be verified. Nothing installed.'
-    }
-    . $verifier
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072  # TLS 1.2
     $headers = @{ 'User-Agent' = 'pak-install' }
     try {
@@ -113,11 +158,7 @@ function Save-ReleaseExe([string]$WorkDir, [string]$Current) {
     $manifest = [IO.File]::ReadAllBytes((Save-Asset "$asset.manifest"))
     $sigText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Save-Asset "$asset.manifest.sig"))).Trim()
     $signature = ConvertFrom-Hex $sigText
-    $verdict = $null
-    if ($null -ne $signature -and $manifest.Length -le 1024) {
-        $verdict = Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature
-    }
-    if (-not ($verdict -is [bool] -and $verdict)) {
+    if (-not ($manifest.Length -le 1024 -and (Test-Ed25519 (ConvertFrom-Hex $releaseKey) $manifest $signature))) {
         throw 'Bad release signature - refusing to install.'
     }
     $text = [Text.Encoding]::ASCII.GetString($manifest)

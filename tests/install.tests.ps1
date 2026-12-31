@@ -1,5 +1,6 @@
 # Tests install.ps1 against a throwaway folder, a throwaway registry key, a faked
-# GitHub and throwaway signing keys. Never touches the real user PATH. Needs cargo.
+# GitHub and throwaway signing keys. Never touches the real user PATH.
+# Needs cargo and nuget.org.
 #   pwsh -NoProfile -File tests\install.tests.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\install.tests.ps1
 $ErrorActionPreference = 'Stop'
@@ -41,10 +42,17 @@ function New-Stub([string]$version) {
     [IO.File]::WriteAllText($src, "fn main() { println!(`"pak $version`"); }")
     $out = Join-Path $root "stub$version.exe"
     $ErrorActionPreference = 'Continue'
-    & rustc -o $out $src
+    & rustc --crate-name stub -o $out $src
     return $out
 }
 $v021 = New-Stub '0.2.1'; $v100 = New-Stub '1.0.0'; $v200 = New-Stub '2.0.0'
+
+# The real package, fetched once; the fake below serves it to the installer.
+$ProgressPreference = 'SilentlyContinue'
+$nugetUri = 'https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/2.7.0/bouncycastle.cryptography.2.7.0.nupkg'
+$nupkg = Join-Path $root 'bouncycastle.nupkg'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+Invoke-WebRequest -UseBasicParsing -Uri $nugetUri -OutFile $nupkg
 
 # Fake GitHub: functions win over cmdlets for the script we call.
 $global:fakeAssets = @()
@@ -71,7 +79,7 @@ function Set-Release {
         [IO.File]::WriteAllText("$manifest.sha", (Hash-File $Exe))
         $files = @{ $asset = $Exe; "$asset.sha256" = "$manifest.sha" }
     }
-    $global:fakeFiles = @{}; $global:fetched = @()
+    $global:fakeFiles = @{ $nugetUri = $nupkg }; $global:fetched = @()
     $global:fakeAssets = @(foreach ($n in $files.Keys) {
         $global:fakeFiles["u/$n"] = $files[$n]
         [pscustomobject]@{ name = $n; browser_download_url = "u/$n" }
@@ -82,7 +90,6 @@ function New-Script([string]$publicKey, [string]$minimum) {
     $text = [IO.File]::ReadAllText($original)
     $text = $text -replace "(?m)^\`$releaseKey = '[0-9a-f]*'", "`$releaseKey = '$publicKey'"
     $text = $text -replace "(?m)^\`$minimumVersion = '[0-9.]+'", "`$minimumVersion = '$minimum'"
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'ed25519-verify.ps1') -Destination $root -Force
     $copy = Join-Path $root "install-$([Guid]::NewGuid().ToString('N')).ps1"
     [IO.File]::WriteAllText($copy, $text)
     return $copy
@@ -123,11 +130,15 @@ try {
     Check (-not (Test-Path "$bin\pak.exe")) 'nothing was installed by any of those'
 
     Set-Release $v100 '1.0.0'
-    [IO.File]::WriteAllText("$root\ed25519-verify.ps1", "function Test-Ed25519 { 'yes' }")
-    Refused $ps 'Bad release signature' 'a verifier that answers something other than true'
-    Remove-Item -LiteralPath "$root\ed25519-verify.ps1"
-    Refused $ps 'ed25519-verify\.ps1 is missing' 'to download without the verifier'
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'ed25519-verify.ps1') -Destination $root
+    $bad = Join-Path $root 'bad.nupkg'
+    [IO.File]::WriteAllBytes($bad, [IO.File]::ReadAllBytes($nupkg) + [byte]0)
+    $global:fakeFiles[$nugetUri] = $bad
+    Refused $ps 'does not match the pinned hash' 'a changed BouncyCastle package'
+    $global:fakeFiles.Remove($nugetUri)
+    Refused $ps 'Cannot download BouncyCastle' 'to verify without BouncyCastle'
+    $global:fakeFiles[$nugetUri] = $nupkg
+    # A DLL lying next to the script must not be picked up.
+    [IO.File]::WriteAllText("$root\BouncyCastle.Cryptography.dll", 'planted')
 
     Check (Run-Install $ps) "installs a signed release $why"
     Check ((Hash-File "$bin\pak.exe") -eq (Hash-File $v100)) 'exe in place'

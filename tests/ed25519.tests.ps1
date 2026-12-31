@@ -1,11 +1,17 @@
-# Tests ed25519-verify.ps1: the RFC 8032 vectors, then a comparison with the Rust
-# verifier on random and hostile cases. Both must agree on every one. Needs cargo.
+# Tests Test-Ed25519 in install.ps1: the RFC 8032 vectors, then a comparison with
+# the Rust verifier on random and hostile cases. It must never accept what Rust
+# rejects; the only extra rejections are hand-made mixed-order points.
+# Needs cargo and nuget.org.
 #   pwsh -NoProfile -File tests\ed25519.tests.ps1 [-Rounds 200] [-Seed 7]
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\ed25519.tests.ps1
 param([int]$Rounds = 25, [int]$Seed = 1)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
-. (Join-Path $repoRoot 'ed25519-verify.ps1')
+$ProgressPreference = 'SilentlyContinue'
+# Only the function is taken from the installer; running the script would install.
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'install.ps1'), [ref]$null, [ref]$null)
+$function = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Test-Ed25519' }, $true)
+. ([scriptblock]::Create($function.Extent.Text))
 $failed = 0
 function Check([bool]$ok, [string]$what) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed++ }
@@ -21,6 +27,8 @@ function Test-Cases([string[]]$lines, [string]$what) {
     $wrong = @(); $accepted = 0
     foreach ($line in $lines) {
         $label, $pk, $msg, $sig, $expect = $line -split ' '
+        # A small-order part in A or R: refused here even where Rust accepts.
+        if ($label -like 'mixed-*') { $expect = 'no' }
         $answer = @(Test-Ed25519 (ConvertFrom-TestHex $pk) (ConvertFrom-TestHex $msg) (ConvertFrom-TestHex $sig))
         if ($answer.Count -ne 1 -or $answer[0] -isnot [bool] -or $answer[0] -ne ($expect -eq 'ok')) { $wrong += $line }
         if ($expect -eq 'ok') { $accepted++ }
@@ -40,10 +48,11 @@ Check ((Test-Ed25519 'text' 'text' 'text') -eq $false) 'wrong types are rejected
 $label, $pk, $msg, $sig, $expect = $rfc[0] -split ' '
 $pk = ConvertFrom-TestHex $pk; $sig = ConvertFrom-TestHex $sig
 Check ((Test-Ed25519 $pk $null $sig) -eq $false) 'null message is rejected'
-function New-Object { throw 'injected failure' }
+$library = $script:ed25519
+$script:ed25519 = 'not the library'
 $answer = Test-Ed25519 $pk $empty $sig
-Remove-Item function:New-Object
-Check ($answer -is [bool] -and -not $answer) 'an exception inside means reject'
+Check ($answer -is [bool] -and -not $answer) 'an exception while verifying means reject'
+$script:ed25519 = $library
 Check ((Test-Ed25519 $pk $empty $sig) -eq $true) '(the same input is valid without it)'
 
 $tool = Join-Path $repoRoot 'tools\pak-sign'
@@ -55,8 +64,8 @@ if ($LASTEXITCODE -ne 0) { throw 'the case generator failed' }
 $ErrorActionPreference = 'Stop'
 # Sanity: the comparison is worthless if Rust says the same thing every time.
 Check (@($cases -like 'valid * ok').Count -eq $Rounds) 'Rust accepts every honest signature'
-Check (@($cases -like 'mixed-both * ok').Count -gt 0) 'some hand-made mixed-order signatures are valid'
-Test-Cases $cases "same verdict as Rust (seed $Seed)"
+Check (@($cases -like 'mixed-both * ok').Count -gt 0) 'some hand-made mixed-order signatures are valid for Rust'
+Test-Cases $cases "never looser than Rust (seed $Seed)"
 
 if ($failed) { Write-Host "$failed failed"; exit 1 }
 Write-Host 'all passed'

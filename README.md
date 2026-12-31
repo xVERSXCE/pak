@@ -41,7 +41,9 @@ safe to run again. Then open a new terminal and run `pak setup-path` once.
 
 A release is installed only if its manifest carries a valid Ed25519 signature
 from the key pinned in the script, the hash matches, and it is not older than the
-installed pak or the script's minimum version. **Until a release key is pinned,
+installed pak or the script's minimum version. To check the signature the script
+downloads BouncyCastle.Cryptography 2.7.0 from nuget.org (hashes pinned, loaded
+in memory only, nothing installed). **Until a release key is pinned,
 downloading is disabled**; use `-Local`. `-Local` installs your own build and
 checks no signature. Downloading also needs a public repository with a release.
 
