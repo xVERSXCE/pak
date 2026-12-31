@@ -14,9 +14,9 @@ mod config;
 mod files;
 mod install;
 mod net;
+mod selfupdate;
 mod sources;
 use config::Config;
-use install::sha256_hex;
 
 fn home() -> PathBuf {
     std::env::var_os("PAK_HOME").map(PathBuf::from)
@@ -34,16 +34,10 @@ fn load() -> Config {
 fn save(cfg: &Config) {
     if let Err(e) = config::save(&home(), cfg) { eprintln!("pak: {e}"); std::process::exit(1) }
 }
-fn get(url: &str) -> Result<String, String> {
-    net::text(&net::http, url).map_err(|e| e.to_string())
-}
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
     net::json(&net::http, url).map_err(|e| e.to_string())
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
-    net::http(url).map_err(|e| e.to_string())
-}
 // ---------- commands ----------
 fn cmd_doctor() -> i32 {
     let cfg = load();
@@ -83,66 +77,18 @@ fn cmd_search(pkg: &str) -> i32 {
     0
 }
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-fn asset_matches(name: &str) -> bool {
-    let n = name.to_lowercase();
-    let os_ok = if cfg!(windows) { n.contains("windows") || n.ends_with(".exe") }
-        else if cfg!(target_os = "macos") { n.contains("macos") || n.contains("darwin") }
-        else { n.contains("linux") };
-    let arch_ok = if cfg!(target_arch = "x86_64") { n.contains("x86_64") || n.contains("x64") || n.contains("amd64") }
-        else { n.contains("arm64") || n.contains("aarch64") };
-    os_ok && arch_ok && !n.ends_with(".sha256") && !n.ends_with(".txt")
-}
-fn cmd_self_update(repo_arg: Option<&str>, dry: bool) -> i32 {
-    let mut cfg = load();
-    if let Some(r) = repo_arg { cfg.self_repo = Some(r.to_string()); save(&cfg); }
-    let Some(repo) = cfg.self_repo.clone().or_else(|| std::env::var("PAK_REPO").ok()) else {
-        eprintln!("pak: set your GitHub repo once:  pak self-update --repo <owner>/<repo>");
-        return 2;
-    };
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    println!("pak: checking {repo} (current v{VERSION})");
-    let rel = match get_json(&url) { Ok(v) => v, Err(e) => { eprintln!("pak: {e}"); return 1; } };
-    let tag = rel["tag_name"].as_str().unwrap_or("?");
-    let latest = tag.trim_start_matches('v');
-    if latest == VERSION { println!("pak: already current (v{VERSION})"); return 0; }
-    let assets = rel["assets"].as_array().cloned().unwrap_or_default();
-    let Some(asset) = assets.iter().find(|a| asset_matches(a["name"].as_str().unwrap_or(""))) else {
-        eprintln!("pak: release {tag} has no asset for this OS/arch"); return 1;
-    };
-    let name = asset["name"].as_str().unwrap_or("pak");
-    let dl = asset["browser_download_url"].as_str().unwrap_or("");
-    println!("pak: v{VERSION} -> {tag}  ({name})");
-    if dry { println!("$ download {dl}"); return 0; }
-    let bytes = match download(dl) { Ok(b) => b, Err(e) => { eprintln!("pak: {e}"); return 1; } };
-    // Verify against a sibling .sha256 asset when the release provides one.
-    if let Some(sum) = assets.iter().find(|a| a["name"].as_str() == Some(&format!("{name}.sha256"))) {
-        if let Ok(text) = get(sum["browser_download_url"].as_str().unwrap_or("")) {
-            let expected = text.split_whitespace().next().unwrap_or("").to_lowercase();
-            if sha256_hex(&bytes) != expected {
-                eprintln!("pak: SHA-256 mismatch — refusing to install"); return 1;
-            }
-            println!("pak: SHA-256 verified");
-        }
-    }
+fn cmd_self_update(repo: Option<&str>, dry: bool) -> i32 {
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => { eprintln!("pak: {e}"); return 1; } };
-    let staging = exe.with_extension("new");
-    if let Err(e) = fs::write(&staging, &bytes) { eprintln!("pak: {e}"); return 1; }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)); }
-    // Windows cannot overwrite a running exe: move old aside, move new in.
-    let old = exe.with_extension("old");
-    let _ = fs::remove_file(&old);
-    if let Err(e) = fs::rename(&exe, &old).and_then(|_| fs::rename(&staging, &exe)) {
-        eprintln!("pak: could not replace binary: {e}"); return 1;
+    match selfupdate::self_update(&home(), &net::http, repo, dry, VERSION, &exe) {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("pak: {e}"); 1 }
     }
-    println!("pak: updated to {tag}. Old binary kept at {} until next run.", old.display());
-    0
 }
 fn cmd_outdated() -> i32 {
     let cfg = load();
     // pak checks itself first.
     match cfg.self_repo.clone().or_else(|| std::env::var("PAK_REPO").ok()) {
-        Some(repo) => match get_json(&format!("https://api.github.com/repos/{repo}/releases/latest")) {
+        Some(repo) => match get_json(&selfupdate::release_url(&repo)) {
             Ok(rel) => {
                 let latest = rel["tag_name"].as_str().unwrap_or("?").trim_start_matches('v');
                 if latest != VERSION {
@@ -211,14 +157,5 @@ fn report(r: Result<String, String>) -> i32 {
     match r {
         Ok(m) => { println!("pak: {m}"); 0 }
         Err(e) => { eprintln!("pak: {e}"); 1 }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test] fn asset_selection() {
-        assert!(asset_matches(if cfg!(windows) { "pak-windows-x86_64.exe" } else { "pak-linux-x86_64" }));
-        assert!(!asset_matches("pak-linux-x86_64.sha256"));
     }
 }
