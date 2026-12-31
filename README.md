@@ -141,3 +141,7 @@ at their own repository in three places:
   (`self_repo`). `PAK_REPO` is the fallback. Precedence: `--repo`, saved config, `PAK_REPO`.
 - `src/release.rs`: `RELEASE_KEY` is compiled into the binary, so a fork must
   rebuild pak after pinning its key. Release files go to the fork's own GitHub release.
+
+## License
+
+pak is licensed under the GNU GPL version 3 only. Copyright (c) 2026 versxce. See `LICENSE`.
